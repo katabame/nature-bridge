@@ -1,0 +1,63 @@
+import type { PlatformAccessory, Service } from 'homebridge';
+
+import type { Appliance, LightState } from '../api.js';
+import type { NatureRemoPlatform, StateHandler } from '../platform.js';
+import { ensureService, setAccessoryInfo } from './common.js';
+
+/** Light (type 'LIGHT') as a Lightbulb with On. */
+export class LightAccessory implements StateHandler<Appliance> {
+  private readonly service: Service;
+  private state?: LightState | null;
+  private buttons: Set<string>;
+
+  constructor(
+    private readonly platform: NatureRemoPlatform,
+    private readonly accessory: PlatformAccessory,
+    appliance: Appliance,
+  ) {
+    const C = platform.Characteristic;
+    this.state = appliance.light?.state;
+    this.buttons = new Set((appliance.light?.buttons ?? []).map((b) => b.name));
+
+    setAccessoryInfo(platform, accessory, {
+      manufacturer: appliance.model?.manufacturer,
+      model: appliance.model?.name || appliance.model?.remote_name || 'Light',
+      serial: appliance.id,
+    });
+
+    this.service = ensureService(platform, accessory, platform.Service.Lightbulb, appliance.nickname);
+    this.service.getCharacteristic(C.On)
+      .onGet(() => this.isOn())
+      .onSet((v) => this.setOn(v as boolean));
+  }
+
+  update(appliance: Appliance): void {
+    this.state = appliance.light?.state ?? this.state;
+    this.buttons = new Set((appliance.light?.buttons ?? []).map((b) => b.name));
+    this.service.updateCharacteristic(this.platform.Characteristic.On, this.isOn());
+  }
+
+  private isOn(): boolean {
+    return this.state?.power === 'on';
+  }
+
+  private async setOn(on: boolean): Promise<void> {
+    if (on === this.isOn()) {
+      return;
+    }
+    // Prefer explicit on/off buttons; fall back to a toggle button.
+    const button = on
+      ? ['on', 'on-100', 'onoff'].find((b) => this.buttons.has(b))
+      : ['off', 'onoff'].find((b) => this.buttons.has(b));
+    if (!button) {
+      this.platform.log.warn(`[${this.accessory.displayName}] No ${on ? 'on' : 'off'} button available.`);
+      return;
+    }
+    try {
+      this.state = await this.platform.client!.sendLightButton(this.accessory.context.appliance.id, button);
+    } catch (e) {
+      throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending light button "${button}"`);
+    }
+    this.service.updateCharacteristic(this.platform.Characteristic.On, this.isOn());
+  }
+}

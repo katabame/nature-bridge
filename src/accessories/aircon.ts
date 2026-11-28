@@ -1,0 +1,250 @@
+import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
+
+import type { Appliance, AirCon, AirConSettings } from '../api.js';
+import type { NatureRemoPlatform, StateHandler } from '../platform.js';
+import {
+  CurrentState,
+  EXTRA_MODES,
+  MODE_TO_TARGET,
+  TARGET_TO_MODE,
+  TargetState,
+  availableModes,
+  buildRequest,
+  currentState,
+  isFahrenheit,
+  isPoweredOn,
+  temperatureProps,
+  toCelsius,
+  validTargetStates,
+  volumeSteps,
+  volumeToSpeed,
+  type PendingChange,
+} from './airconLogic.js';
+import { ensureService, pruneServices, setAccessoryInfo } from './common.js';
+
+const EXTRA_MODE_LABELS: Record<string, string> = { dry: '除湿', blow: '送風' };
+/** HomeKit sends Active / TargetState / Threshold in quick succession; merge them into one API call. */
+const DEBOUNCE_MS = 500;
+
+/**
+ * Air conditioner (type 'AC') as a HeaterCooler.
+ * 'dry' and 'blow' modes, which HeaterCooler cannot represent, are optionally exposed as extra switches.
+ */
+export class AirconAccessory implements StateHandler<Appliance> {
+  private readonly service: Service;
+  private readonly modeSwitches = new Map<string, Service>();
+  private aircon: AirCon;
+  private settings: AirConSettings;
+  private deviceId?: string;
+  private pending: PendingChange = {};
+  private pendingWaiters: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
+  private timer?: NodeJS.Timeout;
+  /** Last HeaterCooler target, kept while the unit runs in a mode HeaterCooler cannot express. */
+  private lastTarget: number;
+
+  constructor(
+    private readonly platform: NatureRemoPlatform,
+    private readonly accessory: PlatformAccessory,
+    appliance: Appliance,
+  ) {
+    const { Characteristic: C, Service: S } = platform;
+    this.aircon = appliance.aircon!;
+    this.settings = appliance.settings!;
+    this.deviceId = appliance.device?.id;
+    const valid = validTargetStates(this.aircon);
+    this.lastTarget = MODE_TO_TARGET[this.settings.mode] ?? valid[valid.length - 1] ?? TargetState.COOL;
+
+    setAccessoryInfo(platform, accessory, {
+      manufacturer: appliance.model?.manufacturer,
+      model: appliance.model?.name || appliance.model?.remote_name || 'Air Conditioner',
+      serial: appliance.id,
+    });
+
+    this.service = ensureService(platform, accessory, S.HeaterCooler, appliance.nickname);
+
+    this.service.getCharacteristic(C.Active)
+      .onGet(() => (isPoweredOn(this.settings) ? C.Active.ACTIVE : C.Active.INACTIVE))
+      .onSet((v) => this.enqueue({ power: v === C.Active.ACTIVE }));
+
+    this.service.getCharacteristic(C.CurrentHeaterCoolerState)
+      .onGet(() => currentState(this.settings));
+
+    const validTargets = valid.length > 0 ? valid : [TargetState.COOL];
+    const target = this.service.getCharacteristic(C.TargetHeaterCoolerState);
+    target.value = validTargets.includes(this.lastTarget) ? this.lastTarget : validTargets[0];
+    target
+      .setProps({ validValues: validTargets })
+      .onGet(() => this.targetState())
+      .onSet((v) => this.enqueue({ mode: TARGET_TO_MODE[v as number] }));
+
+    this.service.getCharacteristic(C.CurrentTemperature)
+      .setProps({ minValue: -50, maxValue: 100 })
+      .onGet(() => this.currentTemperature());
+
+    this.setupThreshold(C.CoolingThresholdTemperature, 'cool');
+    this.setupThreshold(C.HeatingThresholdTemperature, 'warm');
+    this.setupRotationSpeed();
+    this.setupExtraModeSwitches();
+
+    this.pushState();
+  }
+
+  update(appliance: Appliance): void {
+    if (appliance.aircon) {
+      this.aircon = appliance.aircon;
+    }
+    if (appliance.settings && !this.timer) {
+      this.settings = appliance.settings;
+    }
+    this.deviceId = appliance.device?.id ?? this.deviceId;
+    this.pushState();
+  }
+
+  private setupThreshold(characteristic: typeof this.platform.Characteristic.CoolingThresholdTemperature, mode: string): void {
+    const props = this.aircon.range.modes?.[mode] ? temperatureProps(this.aircon, mode) : undefined;
+    if (!props) {
+      const existing = this.service.characteristics.find((c) => c.UUID === characteristic.UUID);
+      if (existing) {
+        this.service.removeCharacteristic(existing);
+      }
+      return;
+    }
+    const ch = this.service.getCharacteristic(characteristic);
+    // Move the value into the new range first; otherwise HAP warns about an illegal value (e.g. the default 0).
+    ch.value = props.minValue;
+    ch
+      .setProps(props)
+      .onGet(() => this.thresholdValue(mode, props.minValue, props.maxValue))
+      .onSet((v) => {
+        // Apply only when the unit is (about to be) in this threshold's mode, or in an 'auto' mode that
+        // accepts absolute temperatures. Other cases (e.g. heating threshold while cooling) are ignored.
+        const targetMode = this.pending.mode ?? this.settings.mode;
+        if (targetMode === mode || (targetMode === 'auto' && temperatureProps(this.aircon, 'auto'))) {
+          return this.enqueue({ temperature: v as number });
+        }
+      });
+  }
+
+  private setupRotationSpeed(): void {
+    const C = this.platform.Characteristic;
+    const hasVolume = availableModes(this.aircon).some((m) => volumeSteps(this.aircon, m).length > 0);
+    if (!hasVolume) {
+      return;
+    }
+    this.service.getCharacteristic(C.RotationSpeed)
+      .setProps({ minValue: 0, maxValue: 100, minStep: 1 })
+      .onGet(() => volumeToSpeed(volumeSteps(this.aircon, this.settings.mode), this.settings.vol))
+      .onSet((v) => this.enqueue({ speed: v as number }));
+  }
+
+  private setupExtraModeSwitches(): void {
+    const S = this.platform.Service;
+    const C = this.platform.Characteristic;
+    const enabled = this.platform.config.exposeAirconModeSwitches ?? true;
+    const modes = enabled ? EXTRA_MODES.filter((m) => m in (this.aircon.range.modes ?? {})) : [];
+    const keep = new Set<string>(modes.map((m) => `mode-${m}`));
+    pruneServices(this.accessory, S.Switch, keep);
+
+    for (const mode of modes) {
+      const name = `${this.accessory.displayName} ${EXTRA_MODE_LABELS[mode] ?? mode}`;
+      const sw = ensureService(this.platform, this.accessory, S.Switch, name, `mode-${mode}`);
+      sw.getCharacteristic(C.On)
+        .onGet(() => isPoweredOn(this.settings) && this.settings.mode === mode)
+        .onSet((v) => {
+          if (v) {
+            return this.enqueue({ power: true, mode });
+          }
+          if (this.settings.mode === mode) {
+            return this.enqueue({ power: false });
+          }
+        });
+      this.modeSwitches.set(mode, sw);
+    }
+  }
+
+  private targetState(): number {
+    const t = MODE_TO_TARGET[this.settings.mode];
+    if (t !== undefined) {
+      this.lastTarget = t;
+      return t;
+    }
+    return this.lastTarget;
+  }
+
+  private currentTemperature(): number {
+    const te = this.deviceId ? this.platform.devices.get(this.deviceId)?.newest_events?.te?.val : undefined;
+    if (te !== undefined) {
+      return te;
+    }
+    const set = Number(this.settings.temp);
+    return Number.isFinite(set) && this.settings.temp !== '' ? toCelsius(set, isFahrenheit(this.aircon, this.settings)) : 0;
+  }
+
+  private thresholdValue(mode: string, min: number, max: number): number {
+    // Show the set temperature of the current mode when it matches; otherwise clamp something sensible.
+    const raw = this.settings.mode === mode ? Number(this.settings.temp) : NaN;
+    const value = Number.isFinite(raw) && this.settings.temp !== ''
+      ? toCelsius(raw, isFahrenheit(this.aircon, this.settings))
+      : mode === 'warm' ? min : max;
+    return Math.min(max, Math.max(min, value));
+  }
+
+  private enqueue(change: PendingChange): Promise<void> {
+    this.pending = { ...this.pending, ...change };
+    if (this.timer) {
+      clearTimeout(this.timer);
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.pendingWaiters.push({ resolve, reject });
+      this.timer = setTimeout(() => void this.flush(), DEBOUNCE_MS);
+    });
+  }
+
+  private async flush(): Promise<void> {
+    const change = this.pending;
+    const waiters = this.pendingWaiters;
+    this.pending = {};
+    this.pendingWaiters = [];
+    this.timer = undefined;
+
+    const req = buildRequest(this.aircon, this.settings, change);
+    if (!req) {
+      waiters.forEach((w) => w.resolve());
+      this.pushState();
+      return;
+    }
+    const name = this.accessory.displayName;
+    this.platform.log.info(`[${name}] aircon_settings`, JSON.stringify(req));
+    try {
+      this.settings = await this.platform.client!.updateAirconSettings(this.accessory.context.appliance.id, req);
+      waiters.forEach((w) => w.resolve());
+    } catch (e) {
+      const err = this.platform.communicationError(e, `[${name}] Updating air conditioner`);
+      waiters.forEach((w) => w.reject(err));
+    }
+    this.pushState();
+  }
+
+  private pushState(): void {
+    const C = this.platform.Characteristic;
+    const on = isPoweredOn(this.settings);
+    this.service.updateCharacteristic(C.Active, on ? C.Active.ACTIVE : C.Active.INACTIVE);
+    this.service.updateCharacteristic(C.CurrentHeaterCoolerState, on ? currentState(this.settings) : CurrentState.INACTIVE);
+    this.service.updateCharacteristic(C.TargetHeaterCoolerState, this.targetState());
+    this.service.updateCharacteristic(C.CurrentTemperature, this.currentTemperature());
+    for (const [mode, characteristic] of [['cool', C.CoolingThresholdTemperature], ['warm', C.HeatingThresholdTemperature]] as const) {
+      if (this.service.testCharacteristic(characteristic)) {
+        const props = this.service.getCharacteristic(characteristic).props;
+        if (this.settings.mode === mode) {
+          this.service.updateCharacteristic(characteristic, this.thresholdValue(mode, props.minValue!, props.maxValue!));
+        }
+      }
+    }
+    if (this.service.testCharacteristic(C.RotationSpeed)) {
+      this.service.updateCharacteristic(C.RotationSpeed, volumeToSpeed(volumeSteps(this.aircon, this.settings.mode), this.settings.vol));
+    }
+    for (const [mode, sw] of this.modeSwitches) {
+      sw.updateCharacteristic(C.On, on && this.settings.mode === mode);
+    }
+  }
+}

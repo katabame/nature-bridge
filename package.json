@@ -1,0 +1,38 @@
+{
+  "name": "homebridge-nature-bridge",
+  "displayName": "Nature Bridge",
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Homebridge plugin for Nature Remo (Cloud API): air conditioners, lights, TVs, IR signals, sensors and smart meters.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "homebridge-plugin",
+    "supports-hap",
+    "nature-remo",
+    "nature",
+    "remo"
+  ],
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "config.schema.json"
+  ],
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || ^26.0.0",
+    "homebridge": "^1.8.0 || ^2.0.0"
+  },
+  "scripts": {
+    "build": "rimraf ./dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "prepare": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.12.0",
+    "homebridge": "^2.5.0",
+    "rimraf": "^6.1.4",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

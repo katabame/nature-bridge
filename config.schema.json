@@ -1,0 +1,63 @@
+{
+  "pluginAlias": "NatureBridge",
+  "pluginType": "platform",
+  "singular": true,
+  "strictValidation": false,
+  "headerDisplay": "Nature Remo の家電・センサーを HomeKit に公開します。アクセストークンは [home.nature.global](https://home.nature.global) で発行してください。",
+  "schema": {
+    "type": "object",
+    "required": ["name", "accessToken"],
+    "properties": {
+      "name": {
+        "title": "Name",
+        "type": "string",
+        "default": "Nature Remo"
+      },
+      "accessToken": {
+        "title": "Access Token",
+        "type": "string",
+        "description": "Nature Remo Cloud API のアクセストークン"
+      },
+      "refreshInterval": {
+        "title": "Refresh Interval (seconds)",
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
+        "description": "状態取得の間隔。1回の取得で2リクエストを使います（API上限: 5分あたり30リクエスト）。"
+      },
+      "exposeSensors": {
+        "title": "Expose Remo sensors (temperature / humidity / illuminance / motion)",
+        "type": "boolean",
+        "default": true
+      },
+      "motionTimeout": {
+        "title": "Motion timeout (seconds)",
+        "type": "integer",
+        "default": 120,
+        "minimum": 10,
+        "description": "最後の人感イベントからこの秒数の間、動きを検出中として扱います。"
+      },
+      "exposeSignals": {
+        "title": "Expose IR signals of custom appliances as switches",
+        "type": "boolean",
+        "default": true
+      },
+      "exposeAirconModeSwitches": {
+        "title": "Expose air conditioner dry / fan modes as switches",
+        "type": "boolean",
+        "default": true
+      },
+      "smartMeterLightSensor": {
+        "title": "Add a light sensor reporting smart meter power (W as lux) for Home app automations",
+        "type": "boolean",
+        "default": false
+      },
+      "exclude": {
+        "title": "Excluded appliances / devices",
+        "description": "ID またはニックネーム",
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    }
+  }
+}
