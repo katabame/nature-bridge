@@ -2,7 +2,7 @@
   "name": "homebridge-nature-bridge",
   "displayName": "Nature Bridge",
   "type": "module",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Homebridge plugin for Nature Remo (Cloud API): air conditioners, lights, TVs, IR signals, sensors and smart meters.",
   "license": "Apache-2.0",
   "keywords": [
