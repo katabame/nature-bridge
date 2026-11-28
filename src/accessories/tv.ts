@@ -13,12 +13,26 @@ const REMOTE_KEYS: Record<number, string[]> = {
   8: ['ok', 'select', 'enter'], // SELECT
   9: ['back', 'return'], // BACK
   10: ['exit', 'back', 'return'], // EXIT
-  11: ['play', 'pause'], // PLAY_PAUSE
+  // 11: PLAY_PAUSE is handled separately (toggles between 'play' and 'pause').
   15: ['info', 'display', 'menu'], // INFORMATION
-  0: ['rewind'], // REWIND
-  1: ['forward', 'fast-forward'], // FAST_FORWARD
+  0: ['rewind', 'fast-rewind', 'rewind-10-sec'], // REWIND
+  1: ['forward', 'fast-forward', 'forward-30-sec'], // FAST_FORWARD
   2: ['next', 'ch-up'], // NEXT_TRACK
   3: ['prev', 'previous', 'ch-down'], // PREVIOUS_TRACK
+};
+
+const PLAY_PAUSE = 11;
+
+/** TVState.input values that do not match the input button name directly (e.g. 't' for terrestrial). */
+const INPUT_ALIASES: Record<string, string> = {
+  t: 'input-terrestrial',
+};
+
+/** Japanese names for well-known input buttons, used when the input source is first created. */
+const INPUT_LABELS: Record<string, string> = {
+  'input-terrestrial': '地デジ',
+  'input-bs': 'BS',
+  'input-cs': 'CS',
 };
 
 /**
@@ -31,6 +45,10 @@ export class TvAccessory implements StateHandler<Appliance> {
   private buttons: Button[];
   private state?: TVState | null;
   private inputs: Button[] = [];
+  /** Whether 'play' was sent last; PLAY_PAUSE alternates when the remote has separate play / pause buttons. */
+  private playing = false;
+  private lastIdentifier = 1;
+  private readonly applianceId: string;
 
   constructor(
     private readonly platform: NatureRemoPlatform,
@@ -38,6 +56,7 @@ export class TvAccessory implements StateHandler<Appliance> {
     appliance: Appliance,
   ) {
     const { Characteristic: C, Service: S } = platform;
+    this.applianceId = appliance.id;
     this.buttons = appliance.tv?.buttons ?? [];
     this.state = appliance.tv?.state;
     accessory.category = platform.api.hap.Categories.TELEVISION;
@@ -64,9 +83,16 @@ export class TvAccessory implements StateHandler<Appliance> {
         }
         await this.press(on ? ['power-on', 'power'] : ['power-off', 'power']);
         this.accessory.context.tvActive = on;
+        // Homebridge only writes the accessory cache on a clean shutdown; persist now so the state survives a crash.
+        this.platform.api.updatePlatformAccessories([this.accessory]);
       });
 
     this.tv.getCharacteristic(C.RemoteKey).onSet(async (v) => {
+      if (v === PLAY_PAUSE) {
+        await this.press(this.playing ? ['pause', 'play'] : ['play', 'pause']);
+        this.playing = !this.playing;
+        return;
+      }
       const candidates = REMOTE_KEYS[v as number];
       if (candidates) {
         await this.press(candidates);
@@ -79,6 +105,7 @@ export class TvAccessory implements StateHandler<Appliance> {
         const input = this.inputs[(v as number) - 1];
         if (input) {
           await this.press([input.name]);
+          this.lastIdentifier = v as number;
         }
       });
 
@@ -118,7 +145,7 @@ export class TvAccessory implements StateHandler<Appliance> {
     pruneServices(this.accessory, S.InputSource, keep);
 
     this.inputs.forEach((button, i) => {
-      const label = button.label || button.name;
+      const label = INPUT_LABELS[button.name] ?? (button.label || button.name);
       const input = ensureService(this.platform, this.accessory, S.InputSource, label, `input:${button.name}`);
       input
         .setCharacteristic(C.Identifier, i + 1)
@@ -131,8 +158,15 @@ export class TvAccessory implements StateHandler<Appliance> {
 
   private activeIdentifier(): number {
     const input = this.state?.input;
-    const idx = input ? this.inputs.findIndex((b) => b.name === input || b.name === `input-${input}`) : -1;
-    return idx >= 0 ? idx + 1 : 1;
+    if (input) {
+      const names = [input, `input-${input}`, INPUT_ALIASES[input]];
+      const idx = this.inputs.findIndex((b) => names.includes(b.name));
+      if (idx >= 0) {
+        this.lastIdentifier = idx + 1;
+      }
+    }
+    // Keep the last known input rather than jumping to the first one when the state is unknown.
+    return this.lastIdentifier;
   }
 
   private async press(candidates: string[]): Promise<void> {
@@ -143,7 +177,7 @@ export class TvAccessory implements StateHandler<Appliance> {
       return;
     }
     try {
-      const id: string = this.accessory.context.appliance.id;
+      const id = this.applianceId;
       this.state = await this.platform.command(id, () => this.platform.client!.sendTvButton(id, button));
     } catch (e) {
       throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending TV button "${button}"`);

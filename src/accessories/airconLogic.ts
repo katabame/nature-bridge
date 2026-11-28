@@ -125,6 +125,10 @@ export function temperatureProps(aircon: AirCon, mode: string): TempProps | unde
  */
 export function volumeSteps(aircon: AirCon, mode: string): string[] {
   const vols = aircon.range.modes?.[mode]?.vol ?? [];
+  // [""] means the mode has no selectable air volume (e.g. 'dry' on many models): nothing to adjust.
+  if (vols.every((v) => v === '')) {
+    return [];
+  }
   const numeric = vols.filter((v) => v !== 'auto' && v !== '' && Number.isFinite(Number(v))).sort((a, b) => Number(a) - Number(b));
   const others = vols.filter((v) => v !== 'auto' && v !== '' && !Number.isFinite(Number(v)));
   const hasAuto = vols.includes('auto') || vols.includes('');
@@ -133,7 +137,7 @@ export function volumeSteps(aircon: AirCon, mode: string): string[] {
 
 export function volumeToSpeed(steps: string[], vol: string): number {
   if (steps.length === 0) {
-    return 0;
+    return 100; // not adjustable in this mode: shown as automatic
   }
   const v = vol === '' ? 'auto' : vol;
   const idx = steps.indexOf(v);

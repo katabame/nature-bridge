@@ -25,14 +25,18 @@
     "build": "rimraf ./dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build",
-    "prepare": "npm run build"
+    "prepublishOnly": "npm run lint && npm run typecheck && npm test && npm run build",
+    "prepare": "npm run build",
+    "lint": "eslint . --max-warnings=0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^22.12.0",
+    "eslint": "^10.16.0",
     "homebridge": "^2.5.0",
     "rimraf": "^6.1.4",
     "typescript": "^6.0.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"
   },
   "homepage": "https://github.com/katabame/nature-bridge#readme",

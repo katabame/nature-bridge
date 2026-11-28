@@ -1,4 +1,4 @@
-import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
+import type { PlatformAccessory, Service } from 'homebridge';
 
 import type { Appliance, AirCon, AirConSettings } from '../api.js';
 import type { NatureRemoPlatform, StateHandler } from '../platform.js';
@@ -35,6 +35,7 @@ const DEBOUNCE_MS = 500;
 export class AirconAccessory implements StateHandler<Appliance> {
   private readonly service: Service;
   private readonly modeSwitches = new Map<string, Service>();
+  private readonly applianceId: string;
   private aircon: AirCon;
   private settings: AirConSettings;
   private deviceId?: string;
@@ -50,6 +51,7 @@ export class AirconAccessory implements StateHandler<Appliance> {
     appliance: Appliance,
   ) {
     const { Characteristic: C, Service: S } = platform;
+    this.applianceId = appliance.id;
     this.aircon = appliance.aircon!;
     this.settings = appliance.settings!;
     this.deviceId = appliance.device?.id;
@@ -247,7 +249,7 @@ export class AirconAccessory implements StateHandler<Appliance> {
     const name = this.accessory.displayName;
     this.platform.log.info(`[${name}] aircon_settings`, JSON.stringify(req));
     try {
-      const id: string = this.accessory.context.appliance.id;
+      const id = this.applianceId;
       this.settings = await this.platform.command(id, () => this.platform.client!.updateAirconSettings(id, req));
       waiters.forEach((w) => w.resolve());
     } catch (e) {

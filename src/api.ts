@@ -179,6 +179,15 @@ export class NatureClient {
     return remaining !== undefined && remaining <= 0 && resetAt !== undefined && resetAt > this.now();
   }
 
+  /** Requests left in the current rate-limit window, or undefined when unknown or the window has reset. */
+  remainingQuota(): number | undefined {
+    const { remaining, resetAt } = this.rateLimit;
+    if (remaining === undefined || resetAt === undefined || resetAt <= this.now()) {
+      return undefined;
+    }
+    return remaining;
+  }
+
   getDevices(): Promise<Device[]> {
     return this.request<Device[]>('GET', '/1/devices');
   }

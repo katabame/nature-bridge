@@ -6,7 +6,10 @@
   "headerDisplay": "Nature Remo の家電・センサーを HomeKit に公開します。アクセストークンは [home.nature.global](https://home.nature.global) で発行してください。",
   "schema": {
     "type": "object",
-    "required": ["name", "accessToken"],
+    "required": [
+      "name",
+      "accessToken"
+    ],
     "properties": {
       "name": {
         "title": "Name",
@@ -42,6 +45,14 @@
         "type": "boolean",
         "default": true
       },
+      "irPlainSwitches": {
+        "title": "IR appliances to keep as plain switches",
+        "description": "on / off の信号がそろっている赤外線家電は、状態付きの電球 1 つにまとめて公開します。ここに書いた家電（ID またはニックネーム）はまとめず、信号ごとのスイッチのままにします。",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
       "exposeAirconModeSwitches": {
         "title": "Expose air conditioner dry / fan modes as switches",
         "type": "boolean",
@@ -56,7 +67,9 @@
         "title": "Excluded appliances / devices",
         "description": "ID またはニックネーム",
         "type": "array",
-        "items": { "type": "string" }
+        "items": {
+          "type": "string"
+        }
       }
     }
   }

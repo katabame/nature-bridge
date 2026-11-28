@@ -1,12 +1,14 @@
 /**
  * Integration tests: the real Homebridge API and HAP, with the Nature Cloud API stubbed via `fetch`.
  */
+import { readFileSync } from 'node:fs';
+
 import type { PlatformAccessory, Service } from 'homebridge';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // HomebridgeAPI is not part of homebridge's public exports; load it by path for testing.
 import { HomebridgeAPI } from '../node_modules/homebridge/dist/api.js';
-import type { Appliance, Device } from '../src/api.js';
+import type { AirConRangeMode, AirConSettings, Appliance, Device } from '../src/api.js';
 import { NatureRemoPlatform, type NatureBridgeConfig } from '../src/platform.js';
 
 const iso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
@@ -42,6 +44,24 @@ function makeIr(id = 'ir1', signals = [{ id: 's1', name: '電源', image: '' }])
   return { id, type: 'IR', nickname: `扇風機-${id}`, image: '', signals };
 }
 
+/** Real-world data (Toshiba air conditioner and TV), with identifying fields removed. */
+const toshiba = JSON.parse(readFileSync(new URL('./fixtures/toshiba.json', import.meta.url), 'utf8')) as {
+  aircon: { aircon_modes: Record<string, AirConRangeMode>; settings: AirConSettings };
+  tv: NonNullable<Appliance['tv']>;
+};
+
+function toshibaAircon(): Appliance {
+  return {
+    ...makeAircon(),
+    aircon: { tempUnit: 'c', range: { fixedButtons: ['power-off'], modes: toshiba.aircon.aircon_modes } },
+    settings: { ...toshiba.aircon.settings },
+  };
+}
+
+function toshibaTv(): Appliance {
+  return { id: 'tv1', type: 'TV', nickname: 'テレビ', image: '', signals: [], tv: structuredClone(toshiba.tv) };
+}
+
 interface Call { method: string; path: string; body: string }
 
 class FakeNature {
@@ -49,23 +69,29 @@ class FakeNature {
   appliances: Appliance[] = [makeAircon(), makeLight(), makeIr(), { id: 'x', type: 'QRIO_LOCK', nickname: 'lock', image: '', signals: [] }];
   calls: Call[] = [];
   status = 200;
+  /** Throw like Node's fetch does when the network is down. */
+  networkDown = false;
+  headers: Record<string, string> = {};
   /** Resolve to release a held GET /1/appliances response. */
   holdAppliances?: Promise<void>;
 
   fetch = async (url: string, init?: RequestInit): Promise<Response> => {
     const path = new URL(url).pathname;
-    const body = String(init?.body ?? '');
+    const body = typeof init?.body === 'string' ? init.body : '';
     const method = init?.method ?? 'GET';
+    if (this.networkDown) {
+      throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND api.nature.global') });
+    }
     this.calls.push({ method, path, body });
     if (this.status !== 200) {
-      return new Response('{}', { status: this.status });
+      return new Response('{}', { status: this.status, headers: this.headers });
     }
-    const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+    const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: this.headers });
     if (path === '/1/devices') {
       return json(this.devices);
     }
     if (path === '/1/appliances') {
-      const snapshot = JSON.parse(JSON.stringify(this.appliances));
+      const snapshot = JSON.parse(JSON.stringify(this.appliances)) as Appliance[];
       await this.holdAppliances;
       return json(snapshot);
     }
@@ -87,6 +113,9 @@ class FakeNature {
       appliance.light.state = { power: button === 'off' ? 'off' : 'on', brightness: '100', last_button: button };
       return json(appliance.light.state);
     }
+    if (path.endsWith('/tv') && appliance?.tv) {
+      return json(appliance.tv.state);
+    }
     if (path.endsWith('/send')) {
       return json({});
     }
@@ -105,22 +134,27 @@ let api: HomebridgeAPI;
 let platform: NatureRemoPlatform;
 let registered: PlatformAccessory[];
 let unregistered: PlatformAccessory[];
+let updated: PlatformAccessory[];
 let logs: Array<[string, string]>;
 
-async function launch(config: Partial<NatureBridgeConfig> = {}): Promise<void> {
+async function launch(config: Partial<NatureBridgeConfig> = {}, cached: PlatformAccessory[] = []): Promise<void> {
+  api?.signalShutdown();
   api = new HomebridgeAPI();
   registered = [];
   unregistered = [];
+  updated = [];
   // Internal events (typed as a const enum in homebridge) that the platform's (un)register calls emit.
   const events = api as unknown as NodeJS.EventEmitter;
   events.on('registerPlatformAccessories', (accs: PlatformAccessory[]) => registered.push(...accs));
   events.on('unregisterPlatformAccessories', (accs: PlatformAccessory[]) => unregistered.push(...accs));
+  events.on('updatePlatformAccessories', (accs: PlatformAccessory[]) => updated.push(...accs));
   logs = [];
   const logger = (level: string) => (...args: unknown[]) => logs.push([level, args.join(' ')]);
   const log = Object.assign(logger('log'), {
     info: logger('info'), warn: logger('warn'), error: logger('error'), debug: logger('debug'), success: logger('success'),
   });
   platform = new NatureRemoPlatform(log as never, { platform: 'NatureBridge', name: 'Nature', accessToken: 'token', ...config }, api);
+  cached.forEach((a) => platform.configureAccessory(a));
   api.signalFinished();
   await flush();
 }
@@ -178,12 +212,85 @@ describe('discovery', () => {
   });
 });
 
+describe('resilience', () => {
+  it('retries the initial fetch quickly when the network is not ready', async () => {
+    nature.networkDown = true;
+    await launch();
+    expect(registered).toEqual([]);
+    const warning = logs.find(([l]) => l === 'warn')?.[1];
+    expect(warning).toContain('ENOTFOUND');
+    expect(warning).toContain('retrying in 5s');
+  });
+
+  it('warns once during an outage and reports recovery', async () => {
+    await launch();
+    nature.networkDown = true;
+    for (let i = 0; i < 5; i++) {
+      await platform.poll();
+    }
+    expect(logs.filter(([l, m]) => l === 'warn' && m.includes('Failed to refresh'))).toHaveLength(1);
+    nature.networkDown = false;
+    await platform.poll();
+    expect(logs.some(([l, m]) => l === 'info' && m.includes('works again after 5 failed'))).toBe(true);
+  });
+
+  it('postpones polling to keep the remaining quota for commands', async () => {
+    await launch();
+    nature.headers = { 'X-Rate-Limit-Remaining': '3', 'X-Rate-Limit-Reset': String(Math.floor(Date.now() / 1000) + 120) };
+    await platform.poll(); // learns the low quota from the response headers
+    const before = nature.calls.length;
+    await platform.poll();
+    expect(nature.calls.length).toBe(before);
+
+    // Commands still go through.
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    await set(lb, api.hap.Characteristic.On, true);
+    expect(nature.posts()).toEqual(['/1/appliances/l1/light button=on']);
+  });
+
+  it('makes cached accessories answer "No Response" until the API is reachable', async () => {
+    await launch();
+    const cached = [...registered];
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+
+    nature.networkDown = true;
+    await launch({}, cached);
+    const C = api.hap.Characteristic;
+    await expect(get(lb, C.On)).rejects.toBe(api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await expect(set(lb, C.On, true)).rejects.toBe(api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    expect(nature.posts()).toEqual([]);
+
+    nature.networkDown = false;
+    await platform.poll();
+    expect(await get(lb, C.On)).toBe(false);
+    await set(lb, C.On, true);
+    expect(nature.posts()).toEqual(['/1/appliances/l1/light button=on']);
+  });
+
+  it('sets up the other accessories when one appliance has unexpected data', async () => {
+    const broken = { ...makeAircon(), id: 'ac2', nickname: '壊れたエアコン', aircon: {} as Appliance['aircon'] };
+    nature.appliances.unshift(broken);
+    await launch();
+    expect(registered.map((a) => a.displayName)).toEqual(expect.arrayContaining(['エアコン', '照明', '扇風機-ir1']));
+    expect(logs.some(([l, m]) => l === 'error' && m.includes('壊れたエアコン'))).toBe(true);
+  });
+
+  it('warns when refreshInterval is below the minimum', async () => {
+    await launch({ refreshInterval: 10 });
+    expect(logs.some(([l, m]) => l === 'warn' && m.includes('using 30s'))).toBe(true);
+  });
+});
+
 describe('air conditioner', () => {
   it('merges Active, mode and temperature into one request', async () => {
     await launch();
     const hc = accessory('エアコン').getService(api.hap.Service.HeaterCooler)!;
     const C = api.hap.Characteristic;
-    await Promise.all([set(hc, C.Active, 1), set(hc, C.TargetHeaterCoolerState, C.TargetHeaterCoolerState.HEAT), set(hc, C.HeatingThresholdTemperature, 22)]);
+    await Promise.all([
+      set(hc, C.Active, 1),
+      set(hc, C.TargetHeaterCoolerState, C.TargetHeaterCoolerState.HEAT),
+      set(hc, C.HeatingThresholdTemperature, 22),
+    ]);
     expect(nature.posts()).toEqual(['/1/appliances/ac1/aircon_settings operation_mode=warm&temperature=22&button=']);
     expect(await get(hc, C.CurrentHeaterCoolerState)).toBe(C.CurrentHeaterCoolerState.HEATING);
   });
@@ -218,6 +325,125 @@ describe('air conditioner', () => {
     nature.holdAppliances = undefined;
     await platform.poll(); // a poll started after the command is applied normally
     expect(await get(lb, C.On)).toBe(true);
+  });
+});
+
+describe('Toshiba air conditioner (real data)', () => {
+  beforeEach(() => {
+    nature.appliances = [toshibaAircon()];
+  });
+
+  it('exposes the right characteristics', async () => {
+    await launch();
+    const hc = accessory('エアコン').getService(api.hap.Service.HeaterCooler)!;
+    const C = api.hap.Characteristic;
+    expect(hc.getCharacteristic(C.TargetHeaterCoolerState).props.validValues).toEqual([0, 1, 2]);
+    expect(hc.getCharacteristic(C.HeatingThresholdTemperature).props).toMatchObject({ minValue: 16, maxValue: 30, minStep: 0.5 });
+    expect(hc.testCharacteristic(C.SwingMode)).toBe(false); // direction range is only ""
+    expect(await get(hc, C.CurrentHeaterCoolerState)).toBe(C.CurrentHeaterCoolerState.HEATING);
+    expect(await get(hc, C.HeatingThresholdTemperature)).toBe(26);
+    expect(await get(hc, C.RotationSpeed)).toBe(83); // level 5 of [1..5, auto]
+  });
+
+  it('does not send relative or unsupported values', async () => {
+    await launch();
+    const hc = accessory('エアコン').getService(api.hap.Service.HeaterCooler)!;
+    const C = api.hap.Characteristic;
+    // 'auto' uses relative offsets (-5..5), so an absolute threshold must not be sent with it.
+    await Promise.all([set(hc, C.TargetHeaterCoolerState, C.TargetHeaterCoolerState.AUTO), set(hc, C.CoolingThresholdTemperature, 24)]);
+    // 'dry' has no selectable air volume.
+    const dry = accessory('エアコン').getServiceById(api.hap.Service.Switch, 'mode-dry')!;
+    await set(dry, C.On, true);
+    await set(hc, C.RotationSpeed, 20);
+    expect(nature.posts()).toEqual([
+      '/1/appliances/ac1/aircon_settings operation_mode=auto',
+      '/1/appliances/ac1/aircon_settings operation_mode=dry',
+    ]);
+  });
+});
+
+describe('Toshiba TV (real data)', () => {
+  it('maps the "t" input state to the terrestrial input, regardless of button order', async () => {
+    const tv = toshibaTv();
+    tv.tv!.buttons = [...tv.tv!.buttons!].reverse(); // terrestrial is no longer the first input
+    nature.appliances = [tv];
+    await launch();
+    const acc = accessory('テレビ');
+    const C = api.hap.Characteristic;
+    const id = await get(acc.getService(api.hap.Service.Television)!, C.ActiveIdentifier);
+    const active = acc.services.find((s) => s.UUID === api.hap.Service.InputSource.UUID && s.getCharacteristic(C.Identifier).value === id);
+    expect(active?.subtype).toBe('input:input-terrestrial');
+    expect(active?.getCharacteristic(C.ConfiguredName).value).toBe('地デジ');
+  });
+
+  it('sends the remote keys this remote actually has', async () => {
+    nature.appliances = [toshibaTv()];
+    await launch();
+    const tv = accessory('テレビ').getService(api.hap.Service.Television)!;
+    const { RemoteKey } = api.hap.Characteristic;
+    const keys = [RemoteKey.REWIND, RemoteKey.FAST_FORWARD, RemoteKey.PLAY_PAUSE, RemoteKey.PLAY_PAUSE, RemoteKey.SELECT, RemoteKey.EXIT];
+    for (const key of keys) {
+      await set(tv, RemoteKey, key);
+    }
+    expect(nature.posts().map((p) => p.split('button=')[1])).toEqual(['fast-rewind', 'fast-forward', 'play', 'pause', 'ok', 'exit']);
+  });
+});
+
+describe('TV', () => {
+  it('persists the power state right away', async () => {
+    nature.appliances.push({
+      id: 'tv1', type: 'TV', nickname: 'テレビ', image: '', signals: [],
+      tv: { buttons: ['power', 'vol-up', 'vol-down'].map((name) => ({ name, image: '', label: name })), state: { input: 't' } },
+    });
+    await launch();
+    const tv = accessory('テレビ');
+    await set(tv.getService(api.hap.Service.Television)!, api.hap.Characteristic.Active, 1);
+    expect(nature.posts()).toEqual(['/1/appliances/tv1/tv button=power']);
+    expect(tv.context.tvActive).toBe(true);
+    expect(updated).toContain(tv);
+  });
+});
+
+describe('IR appliance with on / off signals', () => {
+  const irLight = () => makeIr('irl', [
+    { id: 'sig-on', name: 'on', image: '' },
+    { id: 'sig-off', name: 'off', image: '' },
+    { id: 'sig-power', name: 'power', image: '' },
+  ]);
+
+  it('combines on / off into a light that remembers its state', async () => {
+    nature.appliances = [irLight()];
+    await launch();
+    const acc = accessory('扇風機-irl');
+    const C = api.hap.Characteristic;
+    const light = acc.getService(api.hap.Service.Lightbulb)!;
+    expect(acc.services.filter((s) => s.UUID === api.hap.Service.Switch.UUID).map((s) => s.subtype)).toEqual(['sig-power']);
+    expect(await get(light, C.On)).toBe(false);
+
+    await set(light, C.On, true);
+    await set(light, C.On, true); // re-sent: the remembered state may be wrong after manual operation
+    await set(light, C.On, false);
+    expect(nature.posts()).toEqual(['/1/signals/sig-on/send ', '/1/signals/sig-on/send ', '/1/signals/sig-off/send ']);
+    expect(acc.context.irOn).toBe(false);
+    expect(updated).toContain(acc);
+  });
+
+  it('keeps plain switches when listed in irPlainSwitches', async () => {
+    nature.appliances = [irLight()];
+    await launch({ irPlainSwitches: ['扇風機-irl'] });
+    const acc = accessory('扇風機-irl');
+    expect(acc.getService(api.hap.Service.Lightbulb)).toBeUndefined();
+    expect(acc.services.filter((s) => s.UUID === api.hap.Service.Switch.UUID).map((s) => s.subtype)).toEqual(['sig-on', 'sig-off', 'sig-power']);
+  });
+
+  it('migrates cached plain switches to the light', async () => {
+    nature.appliances = [irLight()];
+    await launch({ irPlainSwitches: ['irl'] });
+    const cached = [...registered];
+    await launch({}, cached);
+    const acc = cached.find((a) => a.displayName === '扇風機-irl')!;
+    expect(acc.getService(api.hap.Service.Lightbulb)).toBeDefined();
+    expect(acc.services.filter((s) => s.UUID === api.hap.Service.Switch.UUID).map((s) => s.subtype)).toEqual(['sig-power']);
   });
 });
 

@@ -4,9 +4,9 @@ import { NatureClient, RateLimitError, parseSmartMeter } from '../src/api.js';
 
 function mockFetch(status: number, body: unknown, headers: Record<string, string> = {}) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
-  const fetch = async (url: string, init?: RequestInit) => {
+  const fetch = (url: string, init?: RequestInit) => {
     calls.push({ url, init });
-    return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
+    return Promise.resolve(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers }));
   };
   return { fetch, calls };
 }

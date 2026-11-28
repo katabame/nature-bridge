@@ -26,6 +26,8 @@ export interface NatureBridgeConfig extends PlatformConfig {
   exclude?: string[];
   exposeSensors?: boolean;
   exposeSignals?: boolean;
+  /** IR appliances (IDs or nicknames) whose on/off signals stay as separate momentary switches. */
+  irPlainSwitches?: string[];
   exposeAirconModeSwitches?: boolean;
   smartMeterLightSensor?: boolean;
   /** Seconds a motion event stays "detected". */
@@ -42,6 +44,12 @@ export interface StateHandler<T> {
 const DEFAULT_REFRESH_SEC = 60;
 // 30 req / 5 min, and each poll uses 2 requests. Keep head-room for commands.
 const MIN_REFRESH_SEC = 30;
+/** Skip a poll when fewer requests than this are left, so commands from HomeKit still go through. */
+const QUOTA_RESERVED_FOR_COMMANDS = 5;
+/** Retry delays (ms) for the initial fetch, e.g. while the network is still coming up after boot. */
+const STARTUP_RETRY_MS = [5_000, 10_000, 20_000, 40_000];
+/** While a failure persists, repeat the warning every N failed polls. */
+const FAILURE_WARN_EVERY = 30;
 
 export class NatureRemoPlatform implements DynamicPlatformPlugin {
   readonly Service: typeof Service;
@@ -57,6 +65,10 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
   /** Time (ms) of the latest command per appliance, to discard poll results fetched before it. */
   private readonly lastCommandAt = new Map<string, number>();
   private authErrorLogged = false;
+  private startAttempts = 0;
+  /** Cached accessories answering "No Response" until discovery succeeds. */
+  private unreachable = false;
+  private consecutiveFailures = 0;
   /** Latest device list, used e.g. for the room temperature of air conditioners. */
   readonly devices = new Map<string, Device>();
 
@@ -80,6 +92,12 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
       return;
     }
     this.client = new NatureClient(token);
+
+    const requested = Number(config.refreshInterval ?? DEFAULT_REFRESH_SEC);
+    if (requested * 1000 !== this.refreshIntervalMs) {
+      log.warn(`refreshInterval ${config.refreshInterval} is invalid or below ${MIN_REFRESH_SEC}s `
+        + `(API limit: 30 requests / 5 minutes); using ${this.refreshIntervalMs / 1000}s.`);
+    }
 
     api.on('didFinishLaunching', () => {
       void this.start();
@@ -108,14 +126,35 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     try {
       [devices, appliances] = await Promise.all([this.client!.getDevices(), this.client!.getAppliances()]);
     } catch (e) {
+      const delay = e instanceof RateLimitError || e instanceof NatureApiError
+        ? this.retryDelayMs(e)
+        : Math.min(this.refreshIntervalMs, STARTUP_RETRY_MS[this.startAttempts] ?? this.refreshIntervalMs);
+      this.startAttempts++;
+      this.markUnreachable();
       if (!this.logAuthError(e)) {
-        this.log.error('Failed to fetch devices from the Nature Cloud API. Cached accessories are kept. Retrying later.', describeError(e));
+        const message = `Failed to fetch devices from the Nature Cloud API (${describeError(e)}). `
+          + `Cached accessories are kept; retrying in ${Math.round(delay / 1000)}s.`;
+        // The first attempts commonly fail while the network is still coming up after boot.
+        if (this.startAttempts <= 2) {
+          this.log.warn(message);
+        } else {
+          this.log.error(message);
+        }
       }
-      this.schedulePoll(this.retryDelayMs(e), true);
+      this.schedulePoll(delay, true);
       return;
     }
+    if (this.startAttempts > 0) {
+      this.log.info('Connected to the Nature Cloud API.');
+    }
+    this.startAttempts = 0;
     this.authErrorLogged = false;
-    this.discover(devices, appliances);
+    try {
+      this.discover(devices, appliances);
+    } catch (e) {
+      // Never let an exception escape: an unhandled rejection would take down all of Homebridge.
+      this.log.error('Failed to set up accessories:', describeError(e));
+    }
     this.schedulePoll(this.refreshIntervalMs);
   }
 
@@ -126,6 +165,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
   private discover(devices: Device[], appliances: Appliance[]): void {
     const seen = new Set<string>();
     this.toRegister = [];
+    this.clearUnreachable();
     this.setDevices(devices);
     this.inventory = inventoryOf(devices, appliances);
 
@@ -145,9 +185,14 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
         if (!events.te && !events.hu && !events.il && !events.mo) {
           continue; // e.g. Nature Remo E has no environment sensors
         }
-        const accessory = this.getOrCreate(`device:${device.id}`, device.name, seen);
-        accessory.context.device = { id: device.id };
-        deviceHandlers.set(device.id, new RemoSensorAccessory(this, accessory, device));
+        const handler = this.isolate(device.name, () => {
+          const accessory = this.getOrCreate(`device:${device.id}`, device.name, seen);
+          accessory.context.device = { id: device.id };
+          return new RemoSensorAccessory(this, accessory, device);
+        });
+        if (handler) {
+          deviceHandlers.set(device.id, handler);
+        }
       }
     }
 
@@ -162,7 +207,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
         applianceHandlers.set(appliance.id, existing);
         continue;
       }
-      const handler = this.createApplianceHandler(appliance, seen);
+      const handler = this.isolate(appliance.nickname, () => this.createApplianceHandler(appliance, seen));
       if (handler) {
         applianceHandlers.set(appliance.id, handler);
       }
@@ -226,6 +271,64 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     }
     this.log.debug(`Skipping unsupported appliance "${appliance.nickname}" (type: ${appliance.type})`);
     return undefined;
+  }
+
+  /**
+   * Set up one accessory, so that unexpected data for one device / appliance does not stop the others.
+   * A failed accessory is kept (not unregistered) and retried on the next discovery.
+   */
+  private isolate<T>(name: string, setup: () => T | undefined): T | undefined {
+    try {
+      return setup();
+    } catch (e) {
+      this.log.error(`Failed to set up "${name}"; skipping it for now:`, describeError(e));
+      this.inventory = ''; // force another discovery attempt on the next poll
+      return undefined;
+    }
+  }
+
+  /**
+   * Until the first successful discovery, cached accessories have no handlers, so HomeKit would show stale
+   * values and silently ignore commands. Make them answer "No Response" instead.
+   */
+  private markUnreachable(): void {
+    if (this.unreachable) {
+      return;
+    }
+    this.unreachable = true;
+    const fail = () => {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    };
+    for (const characteristic of this.cachedCharacteristics()) {
+      characteristic.onGet(fail).onSet(fail);
+    }
+  }
+
+  private clearUnreachable(): void {
+    if (!this.unreachable) {
+      return;
+    }
+    this.unreachable = false;
+    for (const characteristic of this.cachedCharacteristics()) {
+      characteristic.removeOnGet().removeOnSet();
+    }
+  }
+
+  private *cachedCharacteristics() {
+    const info = this.api.hap.Service.AccessoryInformation.UUID;
+    const name = this.Characteristic.Name.UUID;
+    for (const accessory of this.cached.values()) {
+      for (const service of accessory.services) {
+        if (service.UUID === info) {
+          continue;
+        }
+        for (const characteristic of service.characteristics) {
+          if (characteristic.UUID !== name) {
+            yield characteristic;
+          }
+        }
+      }
+    }
   }
 
   private uuidFor(key: string): string {
@@ -296,12 +399,23 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     if (this.polling || !this.client) {
       return;
     }
+    const quota = this.client.remainingQuota();
+    if (quota !== undefined && quota < QUOTA_RESERVED_FOR_COMMANDS) {
+      const resetIn = Math.max(0, (this.client.rateLimit.resetAt ?? 0) - Date.now());
+      this.log.debug(`Only ${quota} API requests left; postponing refresh for ${Math.round(resetIn / 1000)}s to keep them for commands.`);
+      this.schedulePoll(Math.max(this.refreshIntervalMs, resetIn + 1000));
+      return;
+    }
     this.polling = true;
     let next = this.refreshIntervalMs;
     const startedAt = Date.now();
     try {
       const [devices, appliances] = await Promise.all([this.client.getDevices(), this.client.getAppliances()]);
       this.authErrorLogged = false;
+      if (this.consecutiveFailures > 0) {
+        this.log.info(`Refreshing state works again after ${this.consecutiveFailures} failed attempt(s).`);
+        this.consecutiveFailures = 0;
+      }
       if (inventoryOf(devices, appliances) !== this.inventory) {
         this.log.debug('Device / appliance list changed; re-discovering accessories.');
         this.discover(devices, appliances);
@@ -318,8 +432,15 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
         this.safeUpdate(this.applianceHandlers.get(a.id), a);
       }
     } catch (e) {
+      this.consecutiveFailures++;
       if (!this.logAuthError(e)) {
-        this.log.warn('Failed to refresh state:', describeError(e));
+        // Warn on the first failure and periodically after that, instead of on every poll during an outage.
+        const message = `Failed to refresh state: ${describeError(e)}`;
+        if (this.consecutiveFailures === 1 || this.consecutiveFailures % FAILURE_WARN_EVERY === 0) {
+          this.log.warn(this.consecutiveFailures === 1 ? message : `${message} (failed ${this.consecutiveFailures} times in a row)`);
+        } else {
+          this.log.debug(message);
+        }
       }
       next = this.retryDelayMs(e);
     } finally {
@@ -359,7 +480,15 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
 export function describeError(e: unknown): string {
   if (e instanceof Error) {
     const body = (e as { body?: string }).body;
-    return body ? `${e.message} ${body}` : e.message;
+    if (body) {
+      return `${e.message} ${body}`;
+    }
+    // Node's fetch reports network errors as "fetch failed" with the real reason in `cause`.
+    const cause = (e as { cause?: unknown }).cause;
+    if (cause instanceof Error && cause.message) {
+      return `${e.message}: ${cause.message}`;
+    }
+    return e.message;
   }
   return String(e);
 }

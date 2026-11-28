@@ -23,5 +23,6 @@ jobs:
           cache: npm
       # `npm ci` also runs the `prepare` script, i.e. the build.
       - run: npm ci
+      - run: npm run lint
       - run: npm run typecheck
       - run: npm test

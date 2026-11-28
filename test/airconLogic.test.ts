@@ -83,6 +83,12 @@ describe('air volume', () => {
   it('orders numeric levels then auto', () => {
     expect(steps).toEqual(['1', '2', '3', '4', '5', 'auto']);
   });
+  it('treats [""] as not adjustable', () => {
+    const fixed: AirCon = { tempUnit: 'c', range: { fixedButtons: [], modes: { dry: { temp: [], vol: [''], dir: [], dirh: [] } } } };
+    expect(volumeSteps(fixed, 'dry')).toEqual([]);
+    expect(volumeToSpeed([], '')).toBe(100);
+    expect(speedToVolume([], 50)).toBeUndefined();
+  });
   it('maps both ways', () => {
     expect(volumeToSpeed(steps, '1')).toBe(17);
     expect(volumeToSpeed(steps, 'auto')).toBe(100);

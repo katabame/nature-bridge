@@ -9,6 +9,7 @@ export class LightAccessory implements StateHandler<Appliance> {
   private readonly service: Service;
   private state?: LightState | null;
   private buttons: Set<string>;
+  private readonly applianceId: string;
 
   constructor(
     private readonly platform: NatureRemoPlatform,
@@ -16,6 +17,7 @@ export class LightAccessory implements StateHandler<Appliance> {
     appliance: Appliance,
   ) {
     const C = platform.Characteristic;
+    this.applianceId = appliance.id;
     this.state = appliance.light?.state;
     this.buttons = new Set((appliance.light?.buttons ?? []).map((b) => b.name));
 
@@ -54,7 +56,7 @@ export class LightAccessory implements StateHandler<Appliance> {
       return;
     }
     try {
-      const id: string = this.accessory.context.appliance.id;
+      const id = this.applianceId;
       this.state = await this.platform.command(id, () => this.platform.client!.sendLightButton(id, button));
     } catch (e) {
       throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending light button "${button}"`);

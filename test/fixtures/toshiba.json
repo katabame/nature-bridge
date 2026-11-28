@@ -1,0 +1,472 @@
+{
+  "aircon": {
+    "aircon_modes": {
+      "auto": {
+        "temp": [
+          "-5",
+          "-4.5",
+          "-4",
+          "-3.5",
+          "-3",
+          "-2.5",
+          "-2",
+          "-1.5",
+          "-1",
+          "-0.5",
+          "0",
+          "0.5",
+          "1",
+          "1.5",
+          "2",
+          "2.5",
+          "3",
+          "3.5",
+          "4",
+          "4.5",
+          "5"
+        ],
+        "dir": [
+          ""
+        ],
+        "dirh": [
+          ""
+        ],
+        "vol": [
+          ""
+        ]
+      },
+      "blow": {
+        "temp": [
+          ""
+        ],
+        "dir": [
+          ""
+        ],
+        "dirh": [
+          ""
+        ],
+        "vol": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "auto"
+        ]
+      },
+      "cool": {
+        "temp": [
+          "16",
+          "16.5",
+          "17",
+          "17.5",
+          "18",
+          "18.5",
+          "19",
+          "19.5",
+          "20",
+          "20.5",
+          "21",
+          "21.5",
+          "22",
+          "22.5",
+          "23",
+          "23.5",
+          "24",
+          "24.5",
+          "25",
+          "25.5",
+          "26",
+          "26.5",
+          "27",
+          "27.5",
+          "28",
+          "28.5",
+          "29",
+          "29.5",
+          "30"
+        ],
+        "dir": [
+          ""
+        ],
+        "dirh": [
+          ""
+        ],
+        "vol": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "auto"
+        ]
+      },
+      "dry": {
+        "temp": [
+          "16",
+          "16.5",
+          "17",
+          "17.5",
+          "18",
+          "18.5",
+          "19",
+          "19.5",
+          "20",
+          "20.5",
+          "21",
+          "21.5",
+          "22",
+          "22.5",
+          "23",
+          "23.5",
+          "24",
+          "24.5",
+          "25",
+          "25.5",
+          "26",
+          "26.5",
+          "27",
+          "27.5",
+          "28",
+          "28.5",
+          "29",
+          "29.5",
+          "30"
+        ],
+        "dir": [
+          ""
+        ],
+        "dirh": [
+          ""
+        ],
+        "vol": [
+          ""
+        ]
+      },
+      "warm": {
+        "temp": [
+          "16",
+          "16.5",
+          "17",
+          "17.5",
+          "18",
+          "18.5",
+          "19",
+          "19.5",
+          "20",
+          "20.5",
+          "21",
+          "21.5",
+          "22",
+          "22.5",
+          "23",
+          "23.5",
+          "24",
+          "24.5",
+          "25",
+          "25.5",
+          "26",
+          "26.5",
+          "27",
+          "27.5",
+          "28",
+          "28.5",
+          "29",
+          "29.5",
+          "30"
+        ],
+        "dir": [
+          ""
+        ],
+        "dirh": [
+          ""
+        ],
+        "vol": [
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "auto"
+        ]
+      }
+    },
+    "settings": {
+      "temp": "26",
+      "temp_unit": "c",
+      "mode": "warm",
+      "vol": "5",
+      "dir": "",
+      "dirh": "",
+      "button": "",
+      "updated_at": "2026-11-28T03:26:41Z"
+    }
+  },
+  "tv": {
+    "buttons": [
+      {
+        "name": "power",
+        "image": "ico_io",
+        "label": "Power"
+      },
+      {
+        "name": "select-input-src",
+        "image": "ico_input",
+        "label": "Source"
+      },
+      {
+        "name": "tv-schedule",
+        "image": "ico_tv_guide",
+        "label": "Schedule"
+      },
+      {
+        "name": "mute",
+        "image": "ico_mute",
+        "label": "Mute"
+      },
+      {
+        "name": "input-terrestrial",
+        "image": "ico_tv",
+        "label": "Terrestrial"
+      },
+      {
+        "name": "input-bs",
+        "image": "ico_bs",
+        "label": "BS"
+      },
+      {
+        "name": "input-cs",
+        "image": "ico_cs",
+        "label": "CS"
+      },
+      {
+        "name": "select-audio",
+        "image": "ico_select_audio",
+        "label": "Select Audio"
+      },
+      {
+        "name": "ch-1",
+        "image": "ico_number_1",
+        "label": "1"
+      },
+      {
+        "name": "ch-2",
+        "image": "ico_number_2",
+        "label": "2"
+      },
+      {
+        "name": "ch-3",
+        "image": "ico_number_3",
+        "label": "3"
+      },
+      {
+        "name": "ch-4",
+        "image": "ico_number_4",
+        "label": "4"
+      },
+      {
+        "name": "ch-5",
+        "image": "ico_number_5",
+        "label": "5"
+      },
+      {
+        "name": "ch-6",
+        "image": "ico_number_6",
+        "label": "6"
+      },
+      {
+        "name": "ch-7",
+        "image": "ico_number_7",
+        "label": "7"
+      },
+      {
+        "name": "ch-8",
+        "image": "ico_number_8",
+        "label": "8"
+      },
+      {
+        "name": "ch-9",
+        "image": "ico_number_9",
+        "label": "9"
+      },
+      {
+        "name": "ch-10",
+        "image": "ico_number_10",
+        "label": "10"
+      },
+      {
+        "name": "ch-11",
+        "image": "ico_number_11",
+        "label": "11"
+      },
+      {
+        "name": "ch-12",
+        "image": "ico_number_12",
+        "label": "12"
+      },
+      {
+        "name": "back",
+        "image": "ico_return",
+        "label": "Back"
+      },
+      {
+        "name": "menu",
+        "image": "ico_menu",
+        "label": "Menu"
+      },
+      {
+        "name": "display",
+        "image": "ico_display",
+        "label": "Display Change"
+      },
+      {
+        "name": "d",
+        "image": "ico_d",
+        "label": "Data"
+      },
+      {
+        "name": "ch-up",
+        "image": "ico_arrow_top",
+        "label": "Next Channel"
+      },
+      {
+        "name": "ch-down",
+        "image": "ico_arrow_bottom",
+        "label": "Previous Channel"
+      },
+      {
+        "name": "left",
+        "image": "ico_arrow_left",
+        "label": "Left"
+      },
+      {
+        "name": "up",
+        "image": "ico_arrow_top",
+        "label": "Top"
+      },
+      {
+        "name": "right",
+        "image": "ico_arrow_right",
+        "label": "Right"
+      },
+      {
+        "name": "down",
+        "image": "ico_arrow_bottom",
+        "label": "Bottom"
+      },
+      {
+        "name": "ok",
+        "image": "ico_record",
+        "label": "Ok"
+      },
+      {
+        "name": "vol-up",
+        "image": "ico_plus",
+        "label": "Volume Up"
+      },
+      {
+        "name": "vol-down",
+        "image": "ico_minus",
+        "label": "Volume Down"
+      },
+      {
+        "name": "blue",
+        "image": "ico_color_blue",
+        "label": "Blue"
+      },
+      {
+        "name": "red",
+        "image": "ico_color_red",
+        "label": "Red"
+      },
+      {
+        "name": "green",
+        "image": "ico_color_green",
+        "label": "Green"
+      },
+      {
+        "name": "yellow",
+        "image": "ico_color_yellow",
+        "label": "Yellow"
+      },
+      {
+        "name": "fast-rewind",
+        "image": "ico_backward",
+        "label": "Fast Rewind"
+      },
+      {
+        "name": "play",
+        "image": "ico_play",
+        "label": "Play"
+      },
+      {
+        "name": "",
+        "image": "",
+        "label": ""
+      },
+      {
+        "name": "fast-forward",
+        "image": "ico_forward",
+        "label": "Fast Forward"
+      },
+      {
+        "name": "prev",
+        "image": "ico_previous",
+        "label": "Previous"
+      },
+      {
+        "name": "pause",
+        "image": "ico_pause",
+        "label": "Pause"
+      },
+      {
+        "name": "stop",
+        "image": "ico_stop",
+        "label": "Stop"
+      },
+      {
+        "name": "next",
+        "image": "ico_next",
+        "label": "Next"
+      },
+      {
+        "name": "clear-sound",
+        "image": "ico_clear_sound",
+        "label": "Clear Sound"
+      },
+      {
+        "name": "rec-list",
+        "image": "ico_rec_list",
+        "label": "Rec List"
+      },
+      {
+        "name": "settings",
+        "image": "ico_setting",
+        "label": "Settings"
+      },
+      {
+        "name": "subtitle",
+        "image": "ico_subtitle",
+        "label": "Subtitle"
+      },
+      {
+        "name": "exit",
+        "image": "ico_cross",
+        "label": "Exit"
+      },
+      {
+        "name": "rewind-10-sec",
+        "image": "ico_backward",
+        "label": "Rewind 10sec"
+      },
+      {
+        "name": "forward-30-sec",
+        "image": "ico_forward",
+        "label": "Forward 30sec"
+      }
+    ],
+    "state": {
+      "input": "t"
+    }
+  }
+}
