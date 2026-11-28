@@ -13,6 +13,8 @@ import {
   currentState,
   isFahrenheit,
   isPoweredOn,
+  isSwinging,
+  supportsSwing,
   temperatureProps,
   toCelsius,
   validTargetStates,
@@ -84,6 +86,7 @@ export class AirconAccessory implements StateHandler<Appliance> {
     this.setupThreshold(C.CoolingThresholdTemperature, 'cool');
     this.setupThreshold(C.HeatingThresholdTemperature, 'warm');
     this.setupRotationSpeed();
+    this.setupSwingMode();
     this.setupExtraModeSwitches();
 
     this.pushState();
@@ -98,6 +101,15 @@ export class AirconAccessory implements StateHandler<Appliance> {
     }
     this.deviceId = appliance.device?.id ?? this.deviceId;
     this.pushState();
+  }
+
+  dispose(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.pendingWaiters.forEach((w) => w.resolve());
+    this.pendingWaiters = [];
   }
 
   private setupThreshold(characteristic: typeof this.platform.Characteristic.CoolingThresholdTemperature, mode: string): void {
@@ -135,6 +147,25 @@ export class AirconAccessory implements StateHandler<Appliance> {
       .setProps({ minValue: 0, maxValue: 100, minStep: 1 })
       .onGet(() => volumeToSpeed(volumeSteps(this.aircon, this.settings.mode), this.settings.vol))
       .onSet((v) => this.enqueue({ speed: v as number }));
+  }
+
+  private setupSwingMode(): void {
+    const C = this.platform.Characteristic;
+    if (!supportsSwing(this.aircon)) {
+      const existing = this.service.characteristics.find((c) => c.UUID === C.SwingMode.UUID);
+      if (existing) {
+        this.service.removeCharacteristic(existing);
+      }
+      return;
+    }
+    this.service.getCharacteristic(C.SwingMode)
+      .onGet(() => this.swingValue())
+      .onSet((v) => this.enqueue({ swing: v === C.SwingMode.SWING_ENABLED }));
+  }
+
+  private swingValue(): number {
+    const C = this.platform.Characteristic;
+    return isSwinging(this.settings) ? C.SwingMode.SWING_ENABLED : C.SwingMode.SWING_DISABLED;
   }
 
   private setupExtraModeSwitches(): void {
@@ -216,7 +247,8 @@ export class AirconAccessory implements StateHandler<Appliance> {
     const name = this.accessory.displayName;
     this.platform.log.info(`[${name}] aircon_settings`, JSON.stringify(req));
     try {
-      this.settings = await this.platform.client!.updateAirconSettings(this.accessory.context.appliance.id, req);
+      const id: string = this.accessory.context.appliance.id;
+      this.settings = await this.platform.command(id, () => this.platform.client!.updateAirconSettings(id, req));
       waiters.forEach((w) => w.resolve());
     } catch (e) {
       const err = this.platform.communicationError(e, `[${name}] Updating air conditioner`);
@@ -239,6 +271,9 @@ export class AirconAccessory implements StateHandler<Appliance> {
           this.service.updateCharacteristic(characteristic, this.thresholdValue(mode, props.minValue!, props.maxValue!));
         }
       }
+    }
+    if (this.service.testCharacteristic(C.SwingMode)) {
+      this.service.updateCharacteristic(C.SwingMode, this.swingValue());
     }
     if (this.service.testCharacteristic(C.RotationSpeed)) {
       this.service.updateCharacteristic(C.RotationSpeed, volumeToSpeed(volumeSteps(this.aircon, this.settings.mode), this.settings.vol));

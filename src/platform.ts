@@ -15,7 +15,7 @@ import { SignalsAccessory } from './accessories/signals.js';
 import { SmartMeterAccessory } from './accessories/smartMeter.js';
 import { TvAccessory } from './accessories/tv.js';
 import type { Appliance, Device } from './api.js';
-import { NatureClient, RateLimitError } from './api.js';
+import { NatureApiError, NatureClient, RateLimitError } from './api.js';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 
 export interface NatureBridgeConfig extends PlatformConfig {
@@ -35,6 +35,8 @@ export interface NatureBridgeConfig extends PlatformConfig {
 /** Something that can receive fresh state from the Cloud API. */
 export interface StateHandler<T> {
   update(data: T): void;
+  /** Called when the accessory is removed (e.g. to clear timers). */
+  dispose?(): void;
 }
 
 const DEFAULT_REFRESH_SEC = 60;
@@ -48,8 +50,13 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
 
   /** Accessories restored from cache, keyed by UUID. */
   private readonly cached = new Map<string, PlatformAccessory>();
-  private readonly deviceHandlers = new Map<string, StateHandler<Device>>();
-  private readonly applianceHandlers = new Map<string, StateHandler<Appliance>>();
+  private deviceHandlers = new Map<string, StateHandler<Device>>();
+  private applianceHandlers = new Map<string, StateHandler<Appliance>>();
+  /** IDs (and types) seen in the last discovery; a change triggers re-discovery. */
+  private inventory = '';
+  /** Time (ms) of the latest command per appliance, to discard poll results fetched before it. */
+  private readonly lastCommandAt = new Map<string, number>();
+  private authErrorLogged = false;
   /** Latest device list, used e.g. for the room temperature of air conditioners. */
   readonly devices = new Map<string, Device>();
 
@@ -101,22 +108,37 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     try {
       [devices, appliances] = await Promise.all([this.client!.getDevices(), this.client!.getAppliances()]);
     } catch (e) {
-      this.log.error('Failed to fetch devices from the Nature Cloud API. Cached accessories are kept. Retrying later.', describeError(e));
+      if (!this.logAuthError(e)) {
+        this.log.error('Failed to fetch devices from the Nature Cloud API. Cached accessories are kept. Retrying later.', describeError(e));
+      }
       this.schedulePoll(this.retryDelayMs(e), true);
       return;
     }
+    this.authErrorLogged = false;
     this.discover(devices, appliances);
     this.schedulePoll(this.refreshIntervalMs);
   }
 
+  /**
+   * Create accessories for new devices / appliances and remove the ones that disappeared.
+   * Existing handlers are kept as they are.
+   */
   private discover(devices: Device[], appliances: Appliance[]): void {
     const seen = new Set<string>();
     this.toRegister = [];
     this.setDevices(devices);
+    this.inventory = inventoryOf(devices, appliances);
 
+    const deviceHandlers = new Map<string, StateHandler<Device>>();
     if (this.config.exposeSensors ?? true) {
       for (const device of devices) {
         if (this.isExcluded(device.id, device.name)) {
+          continue;
+        }
+        const existing = this.deviceHandlers.get(device.id);
+        if (existing) {
+          seen.add(this.uuidFor(`device:${device.id}`));
+          deviceHandlers.set(device.id, existing);
           continue;
         }
         const events = device.newest_events ?? {};
@@ -124,20 +146,35 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
           continue; // e.g. Nature Remo E has no environment sensors
         }
         const accessory = this.getOrCreate(`device:${device.id}`, device.name, seen);
-        accessory.context.device = device;
-        this.deviceHandlers.set(device.id, new RemoSensorAccessory(this, accessory, device));
+        accessory.context.device = { id: device.id };
+        deviceHandlers.set(device.id, new RemoSensorAccessory(this, accessory, device));
       }
     }
 
+    const applianceHandlers = new Map<string, StateHandler<Appliance>>();
     for (const appliance of appliances) {
       if (this.isExcluded(appliance.id, appliance.nickname)) {
         continue;
       }
+      const existing = this.applianceHandlers.get(appliance.id);
+      if (existing) {
+        seen.add(this.uuidFor(`appliance:${appliance.id}`));
+        applianceHandlers.set(appliance.id, existing);
+        continue;
+      }
       const handler = this.createApplianceHandler(appliance, seen);
       if (handler) {
-        this.applianceHandlers.set(appliance.id, handler);
+        applianceHandlers.set(appliance.id, handler);
       }
     }
+
+    for (const [id, handler] of [...this.deviceHandlers, ...this.applianceHandlers]) {
+      if (!deviceHandlers.has(id) && !applianceHandlers.has(id)) {
+        handler.dispose?.();
+      }
+    }
+    this.deviceHandlers = deviceHandlers;
+    this.applianceHandlers = applianceHandlers;
 
     if (this.toRegister.length > 0) {
       this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, this.toRegister);
@@ -191,8 +228,12 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     return undefined;
   }
 
+  private uuidFor(key: string): string {
+    return this.api.hap.uuid.generate(key);
+  }
+
   private getOrCreate(key: string, name: string, seen: Set<string>): PlatformAccessory {
-    const uuid = this.api.hap.uuid.generate(key);
+    const uuid = this.uuidFor(key);
     seen.add(uuid);
     const existing = this.cached.get(uuid);
     if (existing) {
@@ -230,6 +271,19 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     }, delayMs);
   }
 
+  /** Log an invalid-token error once per streak. Returns true when `e` was an auth error. */
+  private logAuthError(e: unknown): boolean {
+    if (!(e instanceof NatureApiError) || e.status !== 401) {
+      return false;
+    }
+    if (!this.authErrorLogged) {
+      this.log.error('The access token was rejected (HTTP 401). Check "accessToken" in the plugin config; '
+        + 'a revoked token must be re-issued at https://home.nature.global.');
+      this.authErrorLogged = true;
+    }
+    return true;
+  }
+
   private retryDelayMs(e: unknown): number {
     if (e instanceof RateLimitError) {
       return Math.max(this.refreshIntervalMs, e.resetAt - Date.now() + 1000);
@@ -244,17 +298,29 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     }
     this.polling = true;
     let next = this.refreshIntervalMs;
+    const startedAt = Date.now();
     try {
       const [devices, appliances] = await Promise.all([this.client.getDevices(), this.client.getAppliances()]);
+      this.authErrorLogged = false;
+      if (inventoryOf(devices, appliances) !== this.inventory) {
+        this.log.debug('Device / appliance list changed; re-discovering accessories.');
+        this.discover(devices, appliances);
+      }
       this.setDevices(devices);
       for (const d of devices) {
         this.safeUpdate(this.deviceHandlers.get(d.id), d);
       }
       for (const a of appliances) {
+        // A command sent while this poll was in flight already returned newer state.
+        if ((this.lastCommandAt.get(a.id) ?? 0) >= startedAt) {
+          continue;
+        }
         this.safeUpdate(this.applianceHandlers.get(a.id), a);
       }
     } catch (e) {
-      this.log.warn('Failed to refresh state:', describeError(e));
+      if (!this.logAuthError(e)) {
+        this.log.warn('Failed to refresh state:', describeError(e));
+      }
       next = this.retryDelayMs(e);
     } finally {
       this.polling = false;
@@ -267,6 +333,19 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
       handler?.update(data);
     } catch (e) {
       this.log.error('Failed to update accessory state:', describeError(e));
+    }
+  }
+
+  /**
+   * Run a state-changing API call for an appliance. Poll results fetched before the call finishes are
+   * discarded for that appliance so HomeKit does not flip back to the old state.
+   */
+  async command<T>(applianceId: string, fn: () => Promise<T>): Promise<T> {
+    this.lastCommandAt.set(applianceId, Date.now());
+    try {
+      return await fn();
+    } finally {
+      this.lastCommandAt.set(applianceId, Date.now());
     }
   }
 
@@ -283,4 +362,13 @@ export function describeError(e: unknown): string {
     return body ? `${e.message} ${body}` : e.message;
   }
   return String(e);
+}
+
+/** Stable summary of which devices / appliances exist, used to detect additions and removals. */
+function inventoryOf(devices: Device[], appliances: Appliance[]): string {
+  return [
+    ...devices.map((d) => `d:${d.id}`),
+    // IR appliances only get an accessory once they have signals.
+    ...appliances.map((a) => `a:${a.id}:${a.type}:${(a.signals?.length ?? 0) > 0}`),
+  ].sort().join(',');
 }

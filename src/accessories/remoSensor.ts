@@ -16,6 +16,8 @@ export class RemoSensorAccessory implements StateHandler<Device> {
   private humidity?: Service;
   private light?: Service;
   private motion?: Service;
+  private motionTimer?: NodeJS.Timeout;
+  private online = true;
 
   constructor(
     private readonly platform: NatureRemoPlatform,
@@ -57,6 +59,12 @@ export class RemoSensorAccessory implements StateHandler<Device> {
     this.push();
   }
 
+  dispose(): void {
+    if (this.motionTimer) {
+      clearTimeout(this.motionTimer);
+    }
+  }
+
   private toggle(type: ServiceType, name: string, enabled: boolean): Service | undefined {
     const existing = findService(this.accessory, type);
     if (!enabled) {
@@ -70,13 +78,51 @@ export class RemoSensorAccessory implements StateHandler<Device> {
     return service;
   }
 
-  private motionDetected(): boolean {
+  /** Milliseconds until the latest motion event expires (<= 0 when no motion is active). */
+  private motionRemainingMs(): number {
     const mo = this.device.newest_events?.mo;
     if (!mo) {
-      return false;
+      return 0;
     }
     const timeoutMs = (this.platform.config.motionTimeout ?? DEFAULT_MOTION_TIMEOUT_SEC) * 1000;
-    return Date.now() - Date.parse(mo.created_at) < timeoutMs;
+    return Date.parse(mo.created_at) + timeoutMs - Date.now();
+  }
+
+  private motionDetected(): boolean {
+    return this.motionRemainingMs() > 0;
+  }
+
+  /** Clear MotionDetected exactly when the timeout expires instead of waiting for the next poll. */
+  private scheduleMotionReset(): void {
+    if (this.motionTimer) {
+      clearTimeout(this.motionTimer);
+      this.motionTimer = undefined;
+    }
+    const remaining = this.motionRemainingMs();
+    if (this.motion && remaining > 0) {
+      this.motionTimer = setTimeout(() => {
+        this.motionTimer = undefined;
+        this.motion?.updateCharacteristic(this.platform.Characteristic.MotionDetected, this.motionDetected());
+      }, remaining + 100);
+    }
+  }
+
+  private updateOnline(): void {
+    const C = this.platform.Characteristic;
+    // `online` is nullable; only an explicit false means the Remo is offline.
+    const online = this.device.online !== false;
+    if (online !== this.online) {
+      if (online) {
+        this.platform.log.info(`[${this.device.name}] Nature Remo is back online.`);
+      } else {
+        this.platform.log.warn(`[${this.device.name}] Nature Remo is offline; sensor values may be stale.`);
+      }
+      this.online = online;
+    }
+    const fault = online ? C.StatusFault.NO_FAULT : C.StatusFault.GENERAL_FAULT;
+    for (const service of [this.temperature, this.humidity, this.light, this.motion]) {
+      service?.updateCharacteristic(C.StatusFault, fault);
+    }
   }
 
   private push(): void {
@@ -92,6 +138,8 @@ export class RemoSensorAccessory implements StateHandler<Device> {
       this.light?.updateCharacteristic(C.CurrentAmbientLightLevel, illuminance(e.il.val));
     }
     this.motion?.updateCharacteristic(C.MotionDetected, this.motionDetected());
+    this.scheduleMotionReset();
+    this.updateOnline();
   }
 }
 

@@ -8,6 +8,8 @@ import {
   currentState,
   snapTemperature,
   speedToVolume,
+  supportsSwing,
+  swingDirection,
   temperatureProps,
   validTargetStates,
   volumeSteps,
@@ -125,5 +127,38 @@ describe('buildRequest', () => {
 
   it('does not send relative temps when switching to auto', () => {
     expect(buildRequest(aircon, settings(), { mode: 'auto', temperature: 26 })).toEqual({ operation_mode: 'auto', temperature: '2' });
+  });
+});
+
+describe('swing', () => {
+  const swingAircon: AirCon = {
+    tempUnit: 'c',
+    range: {
+      fixedButtons: [],
+      modes: {
+        cool: { temp: temps(18, 30), vol: [], dir: ['auto', 'swing', '1', '2'], dirh: [] },
+        warm: { temp: temps(14, 30), vol: [], dir: ['1', '2', 'swing'], dirh: [] },
+        blow: { temp: [''], vol: [], dir: [], dirh: [] },
+      },
+    },
+  };
+
+  it('detects support', () => {
+    expect(supportsSwing(swingAircon)).toBe(true);
+    expect(supportsSwing(aircon)).toBe(false);
+  });
+
+  it('picks the direction for swing on/off', () => {
+    expect(swingDirection(swingAircon, 'cool', true)).toBe('swing');
+    expect(swingDirection(swingAircon, 'cool', false)).toBe('auto');
+    expect(swingDirection(swingAircon, 'warm', false)).toBe('1');
+    expect(swingDirection(swingAircon, 'blow', true)).toBeUndefined();
+  });
+
+  it('builds requests', () => {
+    expect(buildRequest(swingAircon, settings({ dir: 'auto' }), { swing: true })).toEqual({ air_direction: 'swing' });
+    expect(buildRequest(swingAircon, settings({ dir: 'swing' }), { swing: true })).toBeUndefined();
+    expect(buildRequest(swingAircon, settings({ dir: 'swing' }), { swing: false })).toEqual({ air_direction: 'auto' });
+    expect(buildRequest(swingAircon, settings({ mode: 'blow', dir: '' }), { swing: true })).toBeUndefined();
   });
 });

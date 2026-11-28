@@ -151,6 +151,38 @@ export function speedToVolume(steps: string[], speed: number): string | undefine
   return steps[idx];
 }
 
+export const SWING = 'swing';
+
+/** Whether any mode of this model supports the 'swing' air direction. */
+export function supportsSwing(aircon: AirCon): boolean {
+  return availableModes(aircon).some((m) => (aircon.range.modes?.[m]?.dir ?? []).includes(SWING));
+}
+
+export function isSwinging(settings: AirConSettings): boolean {
+  return settings.dir === SWING;
+}
+
+/**
+ * Air direction to send for a swing on/off request in `mode`, or undefined when the mode has no swing.
+ * Turning swing off prefers 'auto', then '' (automatic), then the first fixed direction.
+ */
+export function swingDirection(aircon: AirCon, mode: string, swing: boolean): string | undefined {
+  const dirs = aircon.range.modes?.[mode]?.dir ?? [];
+  if (!dirs.includes(SWING)) {
+    return undefined;
+  }
+  if (swing) {
+    return SWING;
+  }
+  if (dirs.includes('auto')) {
+    return 'auto';
+  }
+  if (dirs.includes('')) {
+    return '';
+  }
+  return dirs.find((d) => d !== SWING);
+}
+
 /** Pending HomeKit changes merged into a single aircon_settings request. */
 export interface PendingChange {
   power?: boolean;
@@ -158,12 +190,14 @@ export interface PendingChange {
   /** Celsius */
   temperature?: number;
   speed?: number;
+  swing?: boolean;
 }
 
 export interface AirconRequest {
   operation_mode?: string;
   temperature?: string;
   air_volume?: string;
+  air_direction?: string;
   button?: string;
 }
 
@@ -190,6 +224,12 @@ export function buildRequest(aircon: AirCon, settings: AirConSettings, change: P
     const vol = speedToVolume(volumeSteps(aircon, mode), change.speed);
     if (vol !== undefined && vol !== (settings.vol || 'auto')) {
       req.air_volume = vol;
+    }
+  }
+  if (change.swing !== undefined && change.swing !== isSwinging(settings)) {
+    const dir = swingDirection(aircon, mode, change.swing);
+    if (dir !== undefined) {
+      req.air_direction = dir;
     }
   }
 

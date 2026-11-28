@@ -143,7 +143,8 @@ export class TvAccessory implements StateHandler<Appliance> {
       return;
     }
     try {
-      this.state = await this.platform.client!.sendTvButton(this.accessory.context.appliance.id, button);
+      const id: string = this.accessory.context.appliance.id;
+      this.state = await this.platform.command(id, () => this.platform.client!.sendTvButton(id, button));
     } catch (e) {
       throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending TV button "${button}"`);
     }

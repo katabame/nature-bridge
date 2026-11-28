@@ -54,7 +54,8 @@ export class LightAccessory implements StateHandler<Appliance> {
       return;
     }
     try {
-      this.state = await this.platform.client!.sendLightButton(this.accessory.context.appliance.id, button);
+      const id: string = this.accessory.context.appliance.id;
+      this.state = await this.platform.command(id, () => this.platform.client!.sendLightButton(id, button));
     } catch (e) {
       throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending light button "${button}"`);
     }
