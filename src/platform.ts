@@ -41,9 +41,9 @@ export interface StateHandler<T> {
   dispose?(): void;
 }
 
-const DEFAULT_REFRESH_SEC = 60;
+export const DEFAULT_REFRESH_SEC = 60;
 // 30 req / 5 min, and each poll uses 2 requests. Keep head-room for commands.
-const MIN_REFRESH_SEC = 30;
+export const MIN_REFRESH_SEC = 30;
 /** Skip a poll when fewer requests than this are left, so commands from HomeKit still go through. */
 const QUOTA_RESERVED_FOR_COMMANDS = 5;
 /** Retry delays (ms) for the initial fetch, e.g. while the network is still coming up after boot. */

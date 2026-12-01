@@ -4,7 +4,7 @@ import type { Device } from '../api.js';
 import type { NatureRemoPlatform, StateHandler } from '../platform.js';
 import { findService, setAccessoryInfo, type ServiceType } from './common.js';
 
-const DEFAULT_MOTION_TIMEOUT_SEC = 120;
+export const DEFAULT_MOTION_TIMEOUT_SEC = 120;
 
 /**
  * Built-in sensors of a Nature Remo device (newest_events):
