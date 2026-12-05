@@ -26,6 +26,17 @@ export function setAccessoryInfo(
   }
 }
 
+/**
+ * Run `fn` `delayMs` after `answer` (the promise returned to HomeKit) settles. Used to reset momentary controls:
+ * HAP stores the written value when the write is answered, so a reset scheduled earlier would be overwritten.
+ */
+export function afterAnswer(answer: Promise<unknown>, delayMs: number, fn: () => void): void {
+  answer.then(
+    () => setTimeout(fn, delayMs),
+    () => setTimeout(fn, delayMs),
+  );
+}
+
 /** HomeKit rejects accessory information strings shorter than 2 characters. */
 function atLeast2(value: string | undefined, fallback: string): string {
   return value && value.length >= 2 ? value : fallback;

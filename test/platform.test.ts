@@ -85,6 +85,9 @@ class FakeNature {
       throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND api.nature.global') });
     }
     this.calls.push({ method, path, body });
+    if (method === 'POST') {
+      await this.holdPosts;
+    }
     if (this.status !== 200) {
       return new Response('{}', { status: this.status, headers: this.headers });
     }
@@ -97,7 +100,6 @@ class FakeNature {
       await this.holdAppliances;
       return json(snapshot);
     }
-    await this.holdPosts;
     const params = new URLSearchParams(body);
     const appliance = this.appliances.find((a) => path.includes(`/${a.id}/`));
     if (path.endsWith('/aircon_settings') && appliance?.settings) {
@@ -170,14 +172,31 @@ const accessory = (name: string) => {
 const get = (s: Service, c: Parameters<Service['getCharacteristic']>[0]) => s.getCharacteristic(c)!.handleGetRequest();
 const set = (s: Service, c: Parameters<Service['getCharacteristic']>[0], v: unknown) => s.getCharacteristic(c)!.handleSetRequest(v as never);
 
+/** The HAP module Homebridge loads (the same for every HomebridgeAPI instance). */
+const hap = new HomebridgeAPI().hap;
+
+/** Warnings HAP reports for characteristics (e.g. illegal values); the real Homebridge logs these. */
+let hapWarnings: string[];
+
 beforeEach(() => {
   nature = new FakeNature();
   vi.stubGlobal('fetch', nature.fetch);
+  hapWarnings = [];
+  const proto = hap.Characteristic.prototype as unknown as {
+    characteristicWarning(this: { displayName: string }, message: string, type?: string): void;
+  };
+  vi.spyOn(proto, 'characteristicWarning').mockImplementation(function (this: { displayName: string }, message: string, type?: string) {
+    if (type !== 'debug-message') {
+      hapWarnings.push(`${this.displayName}: ${message}`);
+    }
+  });
 });
 
 afterEach(() => {
   api?.signalShutdown();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  expect(hapWarnings, 'HAP characteristic warnings').toEqual([]);
 });
 
 describe('discovery', () => {
@@ -275,7 +294,30 @@ describe('resilience', () => {
     nature.appliances.unshift(broken);
     await launch();
     expect(registered.map((a) => a.displayName)).toEqual(expect.arrayContaining(['エアコン', '照明', '扇風機-ir1']));
-    expect(logs.some(([l, m]) => l === 'error' && m.includes('壊れたエアコン'))).toBe(true);
+    const errors = () => logs.filter(([l, m]) => l === 'error' && m.includes('壊れたエアコン'));
+    expect(errors()).toHaveLength(1);
+
+    // Retried on every poll, but the error is logged only once.
+    await platform.poll();
+    await platform.poll();
+    expect(errors()).toHaveLength(1);
+  });
+
+  it('ignores malformed list entries instead of failing the whole discovery', async () => {
+    nature.devices.push(null as unknown as Device);
+    nature.appliances.push({} as Appliance);
+    await launch();
+    expect(registered.map((a) => a.displayName).sort()).toEqual(['Remo', 'エアコン', '扇風機-ir1', '照明'].sort());
+  });
+
+  it('names devices, appliances and signals that have an empty name', async () => {
+    nature.devices = [makeDevice({ name: '' })];
+    nature.appliances = [{ ...makeLight(), nickname: '' }, makeIr('ir1', [{ id: 's1', name: '', image: '' }, { id: 's2', name: 'x', image: '' }])];
+    nature.appliances[1].nickname = ' ';
+    await launch();
+    expect(registered.map((a) => a.displayName).sort()).toEqual(['Nature Remo', '照明', '赤外線家電'].sort());
+    expect(accessory('赤外線家電').getServiceById(api.hap.Service.Switch, 's1')!.displayName).toBe('赤外線家電 信号 1');
+    expect(logs.filter(([l]) => l === 'error')).toEqual([]);
   });
 
   it('reads hand-written options with the wrong type as intended', async () => {
@@ -333,6 +375,26 @@ describe('air conditioner', () => {
       '/1/appliances/ac1/aircon_settings temperature=22',
     ]);
     expect(await get(hc, C.CoolingThresholdTemperature)).toBe(22);
+  });
+
+  it('turns the unit off from the dry switch only while it is drying', async () => {
+    await launch();
+    const acc = accessory('エアコン');
+    const dry = acc.getServiceById(api.hap.Service.Switch, 'mode-dry')!;
+    const hc = acc.getService(api.hap.Service.HeaterCooler)!;
+    const C = api.hap.Characteristic;
+
+    await set(hc, C.Active, 1); // cooling
+    await set(dry, C.On, false); // not drying: ignored
+    await set(dry, C.On, true);
+    expect(await get(dry, C.On)).toBe(true);
+    await set(dry, C.On, false);
+    expect(nature.posts()).toEqual([
+      '/1/appliances/ac1/aircon_settings button=',
+      '/1/appliances/ac1/aircon_settings operation_mode=dry',
+      '/1/appliances/ac1/aircon_settings button=power-off',
+    ]);
+    expect(await get(hc, C.Active)).toBe(C.Active.INACTIVE);
   });
 
   it('toggles swing', async () => {
@@ -402,6 +464,50 @@ describe('Toshiba air conditioner (real data)', () => {
   });
 });
 
+describe('slow Cloud API', () => {
+  it('answers HomeKit in time and keeps the result of a slow command', async () => {
+    await launch();
+    platform.commandResponseMs = 100;
+    const hc = accessory('エアコン').getService(api.hap.Service.HeaterCooler)!;
+    const C = api.hap.Characteristic;
+    let release!: () => void;
+    nature.holdPosts = new Promise((r) => (release = r));
+
+    const started = Date.now();
+    await set(hc, C.Active, 1); // answered although Nature has not responded yet
+    expect(Date.now() - started).toBeLessThan(1000);
+
+    release();
+    await flush();
+    expect(hc.getCharacteristic(C.Active).value).toBe(C.Active.ACTIVE);
+    expect(logs.filter(([l]) => l === 'error')).toEqual([]);
+  });
+
+  it('reverts the state when a slow command fails after HomeKit was answered', async () => {
+    await launch();
+    platform.commandResponseMs = 100;
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    const C = api.hap.Characteristic;
+    let release!: () => void;
+    nature.holdPosts = new Promise((r) => (release = r));
+
+    await set(lb, C.On, true);
+    expect(lb.getCharacteristic(C.On).value).toBe(true);
+    nature.status = 500;
+    release();
+    await flush();
+    expect(lb.getCharacteristic(C.On).value).toBe(false);
+    expect(logs.some(([l, m]) => l === 'error' && m.includes('Sending light button'))).toBe(true);
+  });
+
+  it('still reports a fast failure as "No Response"', async () => {
+    await launch();
+    nature.status = 500;
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    await expect(set(lb, api.hap.Characteristic.On, true)).rejects.toBe(api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  });
+});
+
 describe('light', () => {
   it('re-sends an explicit on button even when Nature already reports on', async () => {
     nature.appliances = [makeLight('on')];
@@ -465,6 +571,25 @@ describe('TV', () => {
     expect(updated).toContain(tv);
   });
 
+  it('sends volume and mute, and shows mute as off afterwards', async () => {
+    nature.appliances = [toshibaTv()];
+    await launch();
+    const speaker = accessory('テレビ').getService(api.hap.Service.TelevisionSpeaker)!;
+    const C = api.hap.Characteristic;
+    await set(speaker, C.VolumeSelector, C.VolumeSelector.INCREMENT);
+    await set(speaker, C.VolumeSelector, C.VolumeSelector.DECREMENT);
+
+    let release!: () => void;
+    nature.holdPosts = new Promise((r) => (release = r));
+    const muting = set(speaker, C.Mute, true);
+    await new Promise((r) => setTimeout(r, 700)); // slower than the 0.5 s reset
+    release();
+    await muting;
+    await new Promise((r) => setTimeout(r, 600));
+    expect(speaker.getCharacteristic(C.Mute).value).toBe(false);
+    expect(nature.posts().map((p) => p.split('button=')[1])).toEqual(['vol-up', 'vol-down', 'mute']);
+  });
+
   it('keeps the power state and warns when the remote has no power button', async () => {
     nature.appliances = [{
       id: 'tv1', type: 'TV', nickname: 'テレビ', image: '', signals: [],
@@ -500,6 +625,29 @@ describe('TV', () => {
 
     await set(television, api.hap.Characteristic.ActiveIdentifier, 2);
     expect(nature.posts()).toEqual(['/1/appliances/tv1/tv button=input-hdmi1']);
+  });
+});
+
+describe('IR appliance signals', () => {
+  it('sends a signal and turns the switch back off, also after a slow send', async () => {
+    nature.appliances = [makeIr('ir1', [{ id: 's1', name: '電源', image: '' }, { id: 's2', name: '首振り', image: '' }])];
+    await launch();
+    const sw = accessory('扇風機-ir1').getServiceById(api.hap.Service.Switch, 's1')!;
+    const C = api.hap.Characteristic;
+
+    let release!: () => void;
+    nature.holdPosts = new Promise((r) => (release = r));
+    const pressing = set(sw, C.On, true);
+    await new Promise((r) => setTimeout(r, 1200)); // slower than the 1 s reset
+    release();
+    await pressing;
+    expect(nature.posts()).toEqual(['/1/signals/s1/send ']);
+    expect(sw.getCharacteristic(C.On).value).toBe(true);
+    await new Promise((r) => setTimeout(r, 1100));
+    expect(sw.getCharacteristic(C.On).value).toBe(false);
+
+    await set(sw, C.On, false); // turning it off sends nothing
+    expect(nature.posts()).toHaveLength(1);
   });
 });
 
@@ -557,6 +705,18 @@ describe('Remo sensors', () => {
     expect(motion.getCharacteristic(C.MotionDetected).value).toBe(false);
   });
 
+  it('times motion by the Nature server clock when the local clock is off', async () => {
+    const serverNow = Date.now() - 3 * 3600_000; // the local clock is 3 hours ahead
+    nature.headers = { Date: new Date(serverNow).toUTCString() };
+    nature.devices = [makeDevice({ newest_events: { mo: { val: 1, created_at: new Date(serverNow - 10_000).toISOString() } } })];
+    await launch({ motionTimeout: 120 });
+    const motion = accessory('Remo').getService(api.hap.Service.MotionSensor)!;
+    expect(motion.getCharacteristic(api.hap.Characteristic.MotionDetected).value).toBe(true);
+    expect(logs.filter(([l, m]) => l === 'warn' && m.includes('system clock'))).toHaveLength(1);
+    await platform.poll();
+    expect(logs.filter(([l, m]) => l === 'warn' && m.includes('system clock'))).toHaveLength(1); // warned once
+  });
+
   it('reports a fault while the Remo is offline', async () => {
     await launch();
     const temp = accessory('Remo').getService(api.hap.Service.TemperatureSensor)!;
@@ -594,5 +754,47 @@ describe('Remo sensors', () => {
     nature.devices = [makeDevice()];
     await platform.poll();
     expect(accessory('Remo').getService(api.hap.Service.TemperatureSensor)).toBeDefined();
+  });
+});
+
+describe('smart meter', () => {
+  const p = (epc: number, val: string) => ({ name: '', epc, val, updated_at: iso() });
+  const meter = (watts: string): Appliance => ({
+    id: 'sm1', type: 'EL_SMART_METER', nickname: 'スマートメーター', image: '', signals: [],
+    smart_meter: { echonetlite_properties: [p(211, '1'), p(215, '6'), p(224, '5167'), p(225, '1'), p(231, watts)] },
+  });
+  const eve = (service: Service, uuid: string) => service.characteristics.find((c) => c.UUID === uuid)!.value;
+  const CONSUMPTION = 'E863F10D-079E-48FF-8F27-9C2605A29F52';
+  const TOTAL = 'E863F10C-079E-48FF-8F27-9C2605A29F52';
+
+  it('shows power and energy, also when selling power', async () => {
+    nature.appliances = [meter('360')];
+    await launch({ smartMeterLightSensor: true });
+    const acc = accessory('スマートメーター');
+    const outlet = acc.getService(api.hap.Service.Outlet)!;
+    const lux = acc.getServiceById(api.hap.Service.LightSensor, 'power-lux')!;
+    const C = api.hap.Characteristic;
+    expect(eve(outlet, CONSUMPTION)).toBe(360);
+    expect(eve(outlet, TOTAL)).toBe(516.7);
+    expect(outlet.getCharacteristic(C.OutletInUse).value).toBe(true);
+    expect(lux.getCharacteristic(C.CurrentAmbientLightLevel).value).toBe(360);
+
+    nature.appliances = [meter('-1200')]; // solar panels feeding the grid
+    await platform.poll();
+    expect(eve(outlet, CONSUMPTION)).toBe(-1200);
+    expect(outlet.getCharacteristic(C.OutletInUse).value).toBe(false);
+    expect(lux.getCharacteristic(C.CurrentAmbientLightLevel).value).toBe(0.0001);
+  });
+
+  it('cannot be turned off from HomeKit', async () => {
+    nature.appliances = [meter('360')];
+    await launch();
+    const outlet = accessory('スマートメーター').getService(api.hap.Service.Outlet)!;
+    const C = api.hap.Characteristic;
+    expect(accessory('スマートメーター').getServiceById(api.hap.Service.LightSensor, 'power-lux')).toBeUndefined();
+    await set(outlet, C.On, false);
+    await new Promise((r) => setTimeout(r, 400));
+    expect(outlet.getCharacteristic(C.On).value).toBe(true);
+    expect(nature.posts()).toEqual([]);
   });
 });

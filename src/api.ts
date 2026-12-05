@@ -11,6 +11,8 @@
  */
 
 export const API_BASE_URL = 'https://api.nature.global';
+/** Clock differences below this are treated as none. */
+export const CLOCK_TOLERANCE_MS = 5_000;
 
 // ---------- Types (subset of the OpenAPI schemas) ----------
 
@@ -157,7 +159,14 @@ export interface NatureClientOptions {
 }
 
 export class NatureClient {
+  /** Rate-limit state. `resetAt` is in local time (corrected for {@link clockOffsetMs}). */
   readonly rateLimit: RateLimitInfo = {};
+  /**
+   * Server time minus local time (ms), from the `Date` response header; 0 while the clocks agree within
+   * {@link CLOCK_TOLERANCE_MS}. A device without a real-time clock (e.g. a Raspberry Pi before NTP sync) can be off
+   * by hours, which would otherwise block commands after a 429 or break motion timeouts.
+   */
+  clockOffsetMs = 0;
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly fetchFn: FetchLike;
@@ -171,6 +180,11 @@ export class NatureClient {
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.fetchFn = options.fetch ?? ((input, init) => fetch(input, init));
     this.now = options.now ?? Date.now;
+  }
+
+  /** Convert a server timestamp (epoch ms) to local time. */
+  toLocalTime(serverMs: number): number {
+    return serverMs - this.clockOffsetMs;
   }
 
   /** True while the server told us the quota is exhausted. */
@@ -189,11 +203,20 @@ export class NatureClient {
   }
 
   getDevices(): Promise<Device[]> {
-    return this.request<Device[]>('GET', '/1/devices');
+    return this.requestList<Device>('/1/devices');
   }
 
   getAppliances(): Promise<Appliance[]> {
-    return this.request<Appliance[]>('GET', '/1/appliances');
+    return this.requestList<Appliance>('/1/appliances');
+  }
+
+  /** GET a list, dropping entries without an ID so one odd entry cannot break discovery. */
+  private async requestList<T extends { id: string }>(path: string): Promise<T[]> {
+    const data = await this.request<unknown>('GET', path);
+    if (!Array.isArray(data)) {
+      throw new NatureApiError(`GET ${path} returned an unexpected response (not a list)`, 200, JSON.stringify(data).slice(0, 200));
+    }
+    return data.filter((item): item is T => typeof item === 'object' && item !== null && typeof (item as T).id === 'string');
   }
 
   updateAirconSettings(applianceId: string, params: AirConParams): Promise<AirConSettings> {
@@ -239,6 +262,7 @@ export class NatureClient {
       body,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
+    this.updateClockOffset(res.headers);
     this.updateRateLimit(res.headers);
 
     if (res.status === 429) {
@@ -251,7 +275,25 @@ export class NatureClient {
     if (!res.ok) {
       throw new NatureApiError(`${method} ${path} failed: HTTP ${res.status}`, res.status, text);
     }
-    return (text ? JSON.parse(text) : {}) as T;
+    if (!text) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // e.g. an HTML page from a captive portal or proxy
+      throw new NatureApiError(`${method} ${path} returned a response that is not JSON`, res.status, text.slice(0, 200));
+    }
+  }
+
+  private updateClockOffset(headers: Headers): void {
+    const server = Date.parse(headers.get('Date') ?? '');
+    if (Number.isNaN(server)) {
+      return;
+    }
+    // The header has 1-second resolution and the response takes a while; ignore small differences.
+    const offset = server - this.now();
+    this.clockOffsetMs = Math.abs(offset) < CLOCK_TOLERANCE_MS ? 0 : offset;
   }
 
   private updateRateLimit(headers: Headers): void {
@@ -273,7 +315,7 @@ export class NatureClient {
       this.rateLimit.remaining = remaining;
     }
     if (reset !== undefined) {
-      this.rateLimit.resetAt = reset * 1000;
+      this.rateLimit.resetAt = this.toLocalTime(reset * 1000);
     }
   }
 }

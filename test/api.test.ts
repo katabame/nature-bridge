@@ -50,6 +50,45 @@ describe('NatureClient', () => {
   });
 });
 
+describe('NatureClient with a wrong local clock', () => {
+  const HOUR = 3600_000;
+  const server = Date.UTC(2026, 0, 1, 12, 0, 0);
+
+  it('waits only until the actual reset after a 429', async () => {
+    let local = server - 3 * HOUR; // e.g. a Raspberry Pi that has not synced its clock
+    const headers = { Date: new Date(server).toUTCString(), 'X-Rate-Limit-Reset': String((server + 60_000) / 1000) };
+    const client = new NatureClient('t', { fetch: mockFetch(429, '', headers).fetch, now: () => local });
+    await expect(client.getDevices()).rejects.toBeInstanceOf(RateLimitError);
+    expect(client.clockOffsetMs).toBe(3 * HOUR);
+    expect(client.isRateLimited()).toBe(true);
+    local += 61_000;
+    expect(client.isRateLimited()).toBe(false); // not 3 hours later
+  });
+
+  it('ignores small differences', async () => {
+    const client = new NatureClient('t', {
+      fetch: mockFetch(200, [], { Date: new Date(server).toUTCString() }).fetch,
+      now: () => server + 1500,
+    });
+    await client.getDevices();
+    expect(client.clockOffsetMs).toBe(0);
+  });
+});
+
+describe('NatureClient responses', () => {
+  it('rejects non-JSON and non-list responses with a clear error', async () => {
+    const html = new NatureClient('t', { fetch: mockFetch(200, '<html>login</html>').fetch });
+    await expect(html.getDevices()).rejects.toThrow('not JSON');
+    const object = new NatureClient('t', { fetch: mockFetch(200, { message: 'x' }).fetch });
+    await expect(object.getAppliances()).rejects.toThrow('not a list');
+  });
+
+  it('drops list entries without an ID', async () => {
+    const client = new NatureClient('t', { fetch: mockFetch(200, [null, { name: 'x' }, { id: 'a' }]).fetch });
+    expect(await client.getDevices()).toEqual([{ id: 'a' }]);
+  });
+});
+
 describe('parseSmartMeter', () => {
   const p = (epc: number, val: string) => ({ name: '', epc, val, updated_at: '' });
 

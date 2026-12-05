@@ -31,9 +31,10 @@ CI（`.github/workflows/ci.yml`）は Node 22 / 24 で `npm ci`（`prepare` で�
 `src/platform.ts` の `NatureRemoPlatform` が中心。各アクセサリーは `StateHandler<T>`（`update(data)` と任意の `dispose()`）を実装し、プラットフォームが状態を押し込む。
 
 - **状態の流れ**: `onGet` から API を呼ばない。定期取得（`poll()`）で得た状態を `update()` で渡し、各ハンドラーが `updateCharacteristic` で反映する。`onGet` はキャッシュした値を返すだけ。
-- **書き込み**: 状態を変える API 呼び出しは必ず `platform.command(applianceId, fn)` を通す。呼び出し時刻を記録し、その前に始まった定期取得の結果を捨てる（操作後に表示が古い状態へ戻るのを防ぐ）。エラーは `platform.communicationError()` で `HapStatusError`（「応答なし」）にして throw する。
+- **書き込み**: 状態を変える API 呼び出しは必ず `platform.command(applianceId, fn)` を通す。呼び出し時刻を記録し、その前に始まった定期取得の結果を捨てる（操作後に表示が古い状態へ戻るのを防ぐ）。エラーは `platform.communicationError()` で `HapStatusError`（「応答なし」）にして throw する。`onSet` が返す Promise は `platform.respondInTime(work, revert)` で包む（2 秒で HomeKit に先に応答する。HAP は 3 秒で警告、9 秒でエラーにするため。遅れて失敗したら `revert` で表示を戻す）。
 - **検出**: `discover()` は差分方式。既存のハンドラーは作り直さず、新しい ID だけ作り、消えた ID は `dispose()` して unregister する。`inventoryOf()`（ID・type・IR はシグナルの有無）が変わったときだけ定期取得から再検出する。各アクセサリーの生成は `isolate()` で個別に例外を捕まえる（起動時の未処理の例外は Homebridge 全体を落とすため）。
 - **起動時の失敗**: 初回取得が失敗している間は、キャッシュ済みアクセサリーの特性に「応答なし」を返すハンドラーを付ける（`markUnreachable` / `clearUnreachable`）。ネットワークエラーは 5〜40 秒で再試行する。
+- **時刻**: API が返す時刻（`created_at`、`X-Rate-Limit-Reset`）はサーバー時刻。`NatureClient.toLocalTime()` で `Date` ヘッダーから求めた時差を補正してから `Date.now()` と比べる。
 - **上限の扱い**: `NatureClient` がレスポンスヘッダー（`X-Rate-Limit-*`）から残り回数を覚え、429 の後はリセットまで送らない。残りが少ないと定期取得を後回しにして操作用の枠を残す。
 
 アクセサリーの種類（`src/accessories/`）:
@@ -60,10 +61,11 @@ CI（`.github/workflows/ci.yml`）は Node 22 / 24 で `npm ci`（`prepare` で�
 
 - `setProps` で範囲や `validValues` を狭める前に、特性の値を新しい範囲に入れておく（既定値 0 が範囲外だと警告が出る）。
 - Manufacturer / Model / SerialNumber は 2 文字以上でないと HomeKit が拒否する（`setAccessoryInfo` で対処済み）。
+- HAP は書き込みに応答した時点で値を保存する。押すと戻るスイッチなどのリセットは、応答の後に `afterAnswer()` で行う（先にタイマーを始めると、送信が遅いときにリセットが上書きされる）。
 
 ## テスト
 
-- `test/platform.test.ts` は本物の `HomebridgeAPI` と HAP を使う結合テスト。`HomebridgeAPI` は公開されていないので `../node_modules/homebridge/dist/api.js` から読む。Nature API は `FakeNature` が `fetch` を差し替えて模擬する（`holdAppliances` で応答を保留でき、競合状態を再現できる）。
+- `test/platform.test.ts` は本物の `HomebridgeAPI` と HAP を使う結合テスト。`HomebridgeAPI` は公開されていないので `../node_modules/homebridge/dist/api.js` から読む。Nature API は `FakeNature` が `fetch` を差し替えて模擬する（`holdAppliances` / `holdPosts` で応答を保留でき、競合状態を再現できる）。HAP の特性の警告（範囲外の値など。本物の Homebridge ではログに出る）は `afterEach` で検出し、1 件でもあればテストを失敗させる。
 - 不具合を直すときは、修正を外すと失敗するテストを付ける。
 
 ## 文書・リリース

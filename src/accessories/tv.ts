@@ -2,7 +2,7 @@ import type { PlatformAccessory, Service } from 'homebridge';
 
 import type { Appliance, Button, TVState } from '../api.js';
 import type { NatureRemoPlatform, StateHandler } from '../platform.js';
-import { ensureService, pruneServices, setAccessoryInfo } from './common.js';
+import { afterAnswer, ensureService, pruneServices, setAccessoryInfo } from './common.js';
 
 /** HomeKit RemoteKey → candidate Nature TV button names (the first one present on the remote is used). */
 const REMOTE_KEYS: Record<number, string[]> = {
@@ -79,59 +79,73 @@ export class TvAccessory implements StateHandler<Appliance> {
 
     this.tv.getCharacteristic(C.Active)
       .onGet(() => (this.isActive() ? C.Active.ACTIVE : C.Active.INACTIVE))
-      .onSet(async (v) => {
-        const on = v === C.Active.ACTIVE;
-        if (on === this.isActive()) {
-          return;
-        }
-        if (!await this.press(on ? ['power-on', 'power'] : ['power-off', 'power'], 'warn')) {
-          // Nothing was sent; keep showing the previous state.
-          setTimeout(() => this.tv.updateCharacteristic(C.Active, this.isActive() ? C.Active.ACTIVE : C.Active.INACTIVE), 300);
-          return;
-        }
-        this.accessory.context.tvActive = on;
-        // Homebridge only writes the accessory cache on a clean shutdown; persist now so the state survives a crash.
-        this.platform.api.updatePlatformAccessories([this.accessory]);
-      });
+      .onSet((v) => this.platform.respondInTime(this.setActive(v === C.Active.ACTIVE), () => this.pushActive()));
 
-    this.tv.getCharacteristic(C.RemoteKey).onSet(async (v) => {
-      if (v === PLAY_PAUSE) {
-        await this.press(this.playing ? ['pause', 'play'] : ['play', 'pause']);
-        this.playing = !this.playing;
-        return;
-      }
-      const candidates = REMOTE_KEYS[v as number];
-      if (candidates) {
-        await this.press(candidates);
-      }
-    });
+    this.tv.getCharacteristic(C.RemoteKey).onSet((v) => this.platform.respondInTime(this.pressRemoteKey(v as number)));
 
     this.tv.getCharacteristic(C.ActiveIdentifier)
       .onGet(() => this.activeIdentifier())
-      .onSet(async (v) => {
-        const input = this.inputs[(v as number) - 1];
-        if (input && await this.press([input.name])) {
-          this.lastIdentifier = v as number;
-        }
-      });
+      .onSet((v) => this.platform.respondInTime(
+        this.selectInput(v as number),
+        () => this.tv.updateCharacteristic(C.ActiveIdentifier, this.activeIdentifier()),
+      ));
 
     this.speaker = ensureService(platform, accessory, S.TelevisionSpeaker, `${appliance.nickname} Speaker`);
     this.speaker
       .setCharacteristic(C.Active, C.Active.ACTIVE)
       .setCharacteristic(C.VolumeControlType, C.VolumeControlType.RELATIVE);
-    this.speaker.getCharacteristic(C.VolumeSelector).onSet(async (v) => {
-      await this.press(v === C.VolumeSelector.INCREMENT ? ['vol-up'] : ['vol-down']);
-    });
+    this.speaker.getCharacteristic(C.VolumeSelector).onSet((v) => this.platform.respondInTime(
+      this.press(v === C.VolumeSelector.INCREMENT ? ['vol-up'] : ['vol-down']),
+    ));
     this.speaker.getCharacteristic(C.Mute)
       .onGet(() => false)
-      .onSet(async () => {
-        await this.press(['mute']);
+      .onSet(() => {
         // Mute is a toggle on IR remotes and its state is unknown; always report unmuted.
-        setTimeout(() => this.speaker.updateCharacteristic(C.Mute, false), 500);
+        const answer = this.platform.respondInTime(this.press(['mute']));
+        afterAnswer(answer, 500, () => this.speaker.updateCharacteristic(C.Mute, false));
+        return answer;
       });
     this.tv.addLinkedService(this.speaker);
 
     this.setupInputs();
+  }
+
+  private async setActive(on: boolean): Promise<void> {
+    if (on === this.isActive()) {
+      return;
+    }
+    if (!await this.press(on ? ['power-on', 'power'] : ['power-off', 'power'], 'warn')) {
+      // Nothing was sent; keep showing the previous state.
+      setTimeout(() => this.pushActive(), 300);
+      return;
+    }
+    this.accessory.context.tvActive = on;
+    // Homebridge only writes the accessory cache on a clean shutdown; persist now so the state survives a crash.
+    this.platform.api.updatePlatformAccessories([this.accessory]);
+  }
+
+  private pushActive(): void {
+    const C = this.platform.Characteristic;
+    this.tv.updateCharacteristic(C.Active, this.isActive() ? C.Active.ACTIVE : C.Active.INACTIVE);
+  }
+
+  private async pressRemoteKey(key: number): Promise<void> {
+    if (key === PLAY_PAUSE) {
+      await this.press(this.playing ? ['pause', 'play'] : ['play', 'pause']);
+      this.playing = !this.playing;
+      return;
+    }
+    const candidates = REMOTE_KEYS[key];
+    if (candidates) {
+      await this.press(candidates);
+    }
+  }
+
+  private async selectInput(identifier: number): Promise<void> {
+    const input = this.inputs[identifier - 1];
+    if (input && await this.press([input.name])) {
+      this.lastIdentifier = identifier;
+    }
   }
 
   update(appliance: Appliance): void {

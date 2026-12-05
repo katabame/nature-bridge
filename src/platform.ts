@@ -37,6 +37,13 @@ const QUOTA_RESERVED_FOR_COMMANDS = 5;
 const STARTUP_RETRY_MS = [5_000, 10_000, 20_000, 40_000];
 /** While a failure persists, repeat the warning every N failed polls. */
 const FAILURE_WARN_EVERY = 30;
+/**
+ * How long a HomeKit write waits for its Cloud API request. HAP logs "slow to respond" after 3 s and gives up with
+ * an error after 9 s, while Nature can take several seconds (especially for air conditioners).
+ */
+export const COMMAND_RESPONSE_MS = 2000;
+/** Warn about the system clock when it differs from the Nature server by this much. */
+const CLOCK_WARN_MS = 60_000;
 
 export class NatureRemoPlatform implements DynamicPlatformPlugin {
   readonly Service: typeof Service;
@@ -53,6 +60,9 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
   /** Time (ms) of the latest command per appliance, to discard poll results fetched before it. */
   private readonly lastCommandAt = new Map<string, number>();
   private authErrorLogged = false;
+  private clockWarned = false;
+  /** Names of accessories whose set-up failed, to log each failure once. */
+  private readonly failedSetups = new Set<string>();
   private startAttempts = 0;
   /** Cached accessories answering "No Response" until discovery succeeds. */
   private unreachable = false;
@@ -120,7 +130,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     let devices: Device[];
     let appliances: Appliance[];
     try {
-      [devices, appliances] = await Promise.all([this.client!.getDevices(), this.client!.getAppliances()]);
+      [devices, appliances] = await this.fetchAll();
     } catch (e) {
       const delay = e instanceof RateLimitError || e instanceof NatureApiError
         ? this.retryDelayMs(e)
@@ -274,9 +284,14 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
    */
   private isolate<T>(name: string, setup: () => T | undefined): T | undefined {
     try {
-      return setup();
+      const result = setup();
+      this.failedSetups.delete(name);
+      return result;
     } catch (e) {
-      this.log.error(`Failed to set up "${name}"; skipping it for now:`, describeError(e));
+      // Retried on every poll; log the error once instead of every refresh interval.
+      const log = this.failedSetups.has(name) ? this.log.debug : this.log.error;
+      log.call(this.log, `Failed to set up "${name}"; skipping it for now:`, describeError(e));
+      this.failedSetups.add(name);
       this.inventory = ''; // force another discovery attempt on the next poll
       return undefined;
     }
@@ -405,7 +420,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     let next = this.refreshIntervalMs;
     const startedAt = Date.now();
     try {
-      const [devices, appliances] = await Promise.all([this.client.getDevices(), this.client.getAppliances()]);
+      const [devices, appliances] = await this.fetchAll();
       this.authErrorLogged = false;
       if (this.consecutiveFailures > 0) {
         this.log.info(`Refreshing state works again after ${this.consecutiveFailures} failed attempt(s).`);
@@ -444,6 +459,24 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     }
   }
 
+  private async fetchAll(): Promise<[Device[], Appliance[]]> {
+    const [devices, appliances] = await Promise.all([this.client!.getDevices(), this.client!.getAppliances()]);
+    fillMissingNames(devices, appliances);
+    this.checkClock();
+    return [devices, appliances];
+  }
+
+  /** Warn once when the local clock is far off; times from the API are corrected, but other things may break. */
+  private checkClock(): void {
+    const offset = this.client!.clockOffsetMs;
+    const skewed = Math.abs(offset) >= CLOCK_WARN_MS;
+    if (skewed && !this.clockWarned) {
+      this.log.warn(`The system clock is ${Math.round(Math.abs(offset) / 1000)}s ${offset > 0 ? 'behind' : 'ahead of'} `
+        + 'the Nature server. Check the time synchronization (NTP) of this machine.');
+    }
+    this.clockWarned = skewed;
+  }
+
   private safeUpdate<T>(handler: StateHandler<T> | undefined, data: T): void {
     try {
       handler?.update(data);
@@ -463,6 +496,38 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
     } finally {
       this.lastCommandAt.set(applianceId, Date.now());
     }
+  }
+
+  /** Overridable for tests. */
+  commandResponseMs = COMMAND_RESPONSE_MS;
+
+  /**
+   * Answer a HomeKit write with the outcome of `work` if it settles within {@link commandResponseMs}; otherwise
+   * answer "done" and let it finish in the background. A late failure is already logged (via
+   * {@link communicationError}); `revert` then puts the characteristic back to the actual state.
+   */
+  respondInTime(work: Promise<unknown>, revert?: () => void): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let answered = false;
+      const timer = setTimeout(() => {
+        answered = true;
+        resolve();
+      }, this.commandResponseMs);
+      work.then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (e: unknown) => {
+          clearTimeout(timer);
+          if (!answered) {
+            reject(e instanceof Error ? e : new Error(String(e)));
+          } else {
+            revert?.();
+          }
+        },
+      );
+    });
   }
 
   /** Error to throw from onSet handlers so HomeKit shows "No Response". */
@@ -486,6 +551,34 @@ export function describeError(e: unknown): string {
     return e.message;
   }
   return String(e);
+}
+
+/** Names used when Nature returns an empty one (HAP rejects accessories and services without a name). */
+const FALLBACK_NAMES: Record<string, string> = {
+  AC: 'エアコン',
+  LIGHT: '照明',
+  TV: 'テレビ',
+  IR: '赤外線家電',
+  EL_SMART_METER: 'スマートメーター',
+};
+
+/** Fill in empty names in place, so every accessory, service and log line has one. */
+export function fillMissingNames(devices: Device[], appliances: Appliance[]): void {
+  for (const device of devices) {
+    if (!device.name?.trim()) {
+      device.name = 'Nature Remo';
+    }
+  }
+  for (const appliance of appliances) {
+    if (!appliance.nickname?.trim()) {
+      appliance.nickname = FALLBACK_NAMES[appliance.type] ?? appliance.type ?? 'Nature';
+    }
+    appliance.signals?.forEach((signal, i) => {
+      if (!signal.name?.trim()) {
+        signal.name = `信号 ${i + 1}`;
+      }
+    });
+  }
 }
 
 function hasSensors(device: Device): boolean {

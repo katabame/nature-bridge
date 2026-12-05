@@ -104,7 +104,10 @@ export class RemoSensorAccessory implements StateHandler<Device> {
       return 0;
     }
     const timeoutMs = (this.platform.config.motionTimeout ?? DEFAULT_MOTION_TIMEOUT_SEC) * 1000;
-    return Date.parse(mo.created_at) + timeoutMs - Date.now();
+    const createdAt = Date.parse(mo.created_at);
+    // created_at is server time; correct it in case the local clock is off.
+    const localCreatedAt = this.platform.client?.toLocalTime(createdAt) ?? createdAt;
+    return localCreatedAt + timeoutMs - Date.now();
   }
 
   private motionDetected(): boolean {

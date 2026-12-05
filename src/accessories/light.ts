@@ -30,7 +30,10 @@ export class LightAccessory implements StateHandler<Appliance> {
     this.service = ensureService(platform, accessory, platform.Service.Lightbulb, appliance.nickname);
     this.service.getCharacteristic(C.On)
       .onGet(() => this.isOn())
-      .onSet((v) => this.setOn(v as boolean));
+      .onSet((v) => this.platform.respondInTime(
+        this.setOn(v as boolean),
+        () => this.service.updateCharacteristic(C.On, this.isOn()),
+      ));
   }
 
   update(appliance: Appliance): void {

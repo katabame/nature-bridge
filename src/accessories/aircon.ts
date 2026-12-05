@@ -230,10 +230,12 @@ export class AirconAccessory implements StateHandler<Appliance> {
     if (this.timer) {
       clearTimeout(this.timer);
     }
-    return new Promise<void>((resolve, reject) => {
+    const done = new Promise<void>((resolve, reject) => {
       this.pendingWaiters.push({ resolve, reject });
       this.timer = setTimeout(() => void this.flush(), DEBOUNCE_MS);
     });
+    // A late failure needs no revert here: send() pushes the actual state after every request.
+    return this.platform.respondInTime(done);
   }
 
   private async flush(): Promise<void> {

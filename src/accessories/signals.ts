@@ -2,7 +2,7 @@ import type { PlatformAccessory, Service } from 'homebridge';
 
 import type { Appliance, Signal } from '../api.js';
 import type { NatureRemoPlatform, StateHandler } from '../platform.js';
-import { ensureService, findService, pruneServices, setAccessoryInfo } from './common.js';
+import { afterAnswer, ensureService, findService, pruneServices, setAccessoryInfo } from './common.js';
 
 const RESET_MS = 1000;
 
@@ -86,13 +86,14 @@ export class SignalsAccessory implements StateHandler<Appliance> {
     this.light.setPrimaryService(true);
     const on = this.light.getCharacteristic(C.On);
     on.removeOnSet();
-    on.onGet(() => this.isOn()).onSet(async (value) => {
+    const light = this.light;
+    on.onGet(() => this.isOn()).onSet((value) => this.platform.respondInTime((async () => {
       const turnOn = value === true;
       // Always send, even if the remembered state already matches: it may be wrong after manual operation.
       await this.send(turnOn ? pair.on : pair.off);
       this.accessory.context.irOn = turnOn;
       this.platform.api.updatePlatformAccessories([this.accessory]);
-    });
+    })(), () => light.updateCharacteristic(C.On, this.isOn())));
     this.light.updateCharacteristic(C.On, this.isOn());
   }
 
@@ -105,15 +106,13 @@ export class SignalsAccessory implements StateHandler<Appliance> {
     const service = ensureService(this.platform, this.accessory, S.Switch, name, signal.id);
     const on = service.getCharacteristic(C.On);
     on.removeOnSet();
-    on.onGet(() => false).onSet(async (value) => {
+    on.onGet(() => false).onSet((value) => {
       if (!value) {
         return;
       }
-      try {
-        await this.send(signal);
-      } finally {
-        setTimeout(() => service.updateCharacteristic(C.On, false), RESET_MS);
-      }
+      const answer = this.platform.respondInTime(this.send(signal));
+      afterAnswer(answer, RESET_MS, () => service.updateCharacteristic(C.On, false));
+      return answer;
     });
   }
 
