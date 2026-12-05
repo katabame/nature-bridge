@@ -31,11 +31,11 @@ function configKeysUsedInSource(): string[] {
   const keys = new Set<string>();
   for (const file of files) {
     const source = readFileSync(new URL(file, dir), 'utf8');
-    for (const match of source.matchAll(/\bconfig\??\.([a-zA-Z]+)\b/g)) {
+    for (const match of source.matchAll(/(?<![/\w])config\??\.([a-zA-Z]+)\b/g)) {
       keys.add(match[1]);
     }
   }
-  keys.delete('json'); // "config.json" in comments / messages
+  keys.delete('json'); // "config.json" in comments / messages (imports like './config.js' are skipped by the regex)
   return [...keys].sort();
 }
 

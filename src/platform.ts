@@ -16,23 +16,10 @@ import { SmartMeterAccessory } from './accessories/smartMeter.js';
 import { TvAccessory } from './accessories/tv.js';
 import type { Appliance, Device } from './api.js';
 import { NatureApiError, NatureClient, RateLimitError } from './api.js';
+import { normalizeConfig, type NatureBridgeConfig } from './config.js';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 
-export interface NatureBridgeConfig extends PlatformConfig {
-  accessToken?: string;
-  /** Polling interval in seconds. Two requests (devices + appliances) are made per poll. */
-  refreshInterval?: number;
-  /** Appliance / device IDs or nicknames to ignore. */
-  exclude?: string[];
-  exposeSensors?: boolean;
-  exposeSignals?: boolean;
-  /** IR appliances (IDs or nicknames) whose on/off signals stay as separate momentary switches. */
-  irPlainSwitches?: string[];
-  exposeAirconModeSwitches?: boolean;
-  smartMeterLightSensor?: boolean;
-  /** Seconds a motion event stays "detected". */
-  motionTimeout?: number;
-}
+export type { NatureBridgeConfig } from './config.js';
 
 /** Something that can receive fresh state from the Cloud API. */
 export interface StateHandler<T> {
@@ -55,6 +42,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
   readonly Service: typeof Service;
   readonly Characteristic: typeof Characteristic;
   readonly client?: NatureClient;
+  readonly config: NatureBridgeConfig;
 
   /** Accessories restored from cache, keyed by UUID. */
   private readonly cached = new Map<string, PlatformAccessory>();
@@ -80,15 +68,19 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
 
   constructor(
     readonly log: Logging,
-    readonly config: NatureBridgeConfig,
+    rawConfig: PlatformConfig,
     readonly api: API,
   ) {
+    const config = normalizeConfig(rawConfig, log);
+    this.config = config;
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
 
     const token = config.accessToken?.trim();
     if (!token) {
       log.error('accessToken is not configured. Issue one at https://home.nature.global and set it in the plugin config.');
+      // Cached accessories would otherwise show stale values and silently ignore commands.
+      api.on('didFinishLaunching', () => this.markUnreachable());
       return;
     }
     this.client = new NatureClient(token);
@@ -106,6 +98,10 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
       this.stopped = true;
       if (this.pollTimer) {
         clearTimeout(this.pollTimer);
+      }
+      // Clear timers (motion reset, air conditioner debounce) so nothing fires during shutdown.
+      for (const handler of [...this.deviceHandlers.values(), ...this.applianceHandlers.values()]) {
+        handler.dispose?.();
       }
     });
   }
@@ -181,8 +177,7 @@ export class NatureRemoPlatform implements DynamicPlatformPlugin {
           deviceHandlers.set(device.id, existing);
           continue;
         }
-        const events = device.newest_events ?? {};
-        if (!events.te && !events.hu && !events.il && !events.mo) {
+        if (!hasSensors(device)) {
           continue; // e.g. Nature Remo E has no environment sensors
         }
         const handler = this.isolate(device.name, () => {
@@ -493,10 +488,16 @@ export function describeError(e: unknown): string {
   return String(e);
 }
 
+function hasSensors(device: Device): boolean {
+  const events = device.newest_events ?? {};
+  return !!(events.te || events.hu || events.il || events.mo);
+}
+
 /** Stable summary of which devices / appliances exist, used to detect additions and removals. */
 function inventoryOf(devices: Device[], appliances: Appliance[]): string {
   return [
-    ...devices.map((d) => `d:${d.id}`),
+    // A newly set-up Remo may report its sensors only later.
+    ...devices.map((d) => `d:${d.id}:${hasSensors(d)}`),
     // IR appliances only get an accessory once they have signals.
     ...appliances.map((a) => `a:${a.id}:${a.type}:${(a.signals?.length ?? 0) > 0}`),
   ].sort().join(',');

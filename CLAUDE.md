@@ -54,7 +54,7 @@ CI（`.github/workflows/ci.yml`）は Node 22 / 24 で `npm ci`（`prepare` で�
 - **アクセサリーの UUID** は `uuid.generate('device:<id>')` / `uuid.generate('appliance:<id>')`。変えると HomeKit 上で別のアクセサリーになり、利用者の部屋割り・シーン・オートメーションが消える。サービスの subtype（`mode-dry`、`input:<ボタン名>`、シグナル ID）も同様。
 - **ConfiguredName は作成時だけ設定する**（`ensureService`）。毎回設定するとホームアプリで付けた名前が上書きされる。
 - `accessory.context` に保存した値は、Homebridge が正常終了時にしかディスクへ書かない。すぐ残したい値は `api.updatePlatformAccessories()` を呼ぶ。
-- 設定キーを足したら `config.schema.json` の `schema.properties` と `layout` の両方に追加する（`test/configSchema.test.ts` が検出する）。既定値の定数（`DEFAULT_REFRESH_SEC` など）とスキーマの既定値もテストで照合している。
+- 設定キーを足したら `config.schema.json` の `schema.properties` と `layout` の両方に追加する（`test/configSchema.test.ts` が検出する）。真偽値・配列・正の数のキーは `src/config.ts` の `BOOLEAN_KEYS` などにも足す（手書きの config.json の型違いを読み込み時に直している。`test/config.test.ts` がスキーマの型と照合する）。既定値の定数（`DEFAULT_REFRESH_SEC` など）とスキーマの既定値もテストで照合している。
 
 ## HAP の注意点
 

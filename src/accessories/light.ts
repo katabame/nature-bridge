@@ -44,13 +44,15 @@ export class LightAccessory implements StateHandler<Appliance> {
   }
 
   private async setOn(on: boolean): Promise<void> {
-    if (on === this.isOn()) {
-      return;
-    }
     // Prefer explicit on/off buttons; fall back to a toggle button.
     const button = on
       ? ['on', 'on-100', 'onoff'].find((b) => this.buttons.has(b))
       : ['off', 'onoff'].find((b) => this.buttons.has(b));
+    // Nature's light state is only a guess from the last IR signal, so an explicit on/off button is sent even when
+    // the state already matches (e.g. after using the wall switch). A toggle button would do the opposite, though.
+    if (on === this.isOn() && (!button || button === 'onoff')) {
+      return;
+    }
     if (!button) {
       this.platform.log.warn(`[${this.accessory.displayName}] No ${on ? 'on' : 'off'} button available.`);
       return;

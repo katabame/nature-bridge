@@ -24,9 +24,7 @@ export class RemoSensorAccessory implements StateHandler<Device> {
     private readonly accessory: PlatformAccessory,
     device: Device,
   ) {
-    const { Characteristic: C, Service: S } = platform;
     this.device = device;
-    const events = device.newest_events ?? {};
 
     setAccessoryInfo(platform, accessory, {
       model: 'Nature Remo',
@@ -34,28 +32,13 @@ export class RemoSensorAccessory implements StateHandler<Device> {
       firmware: device.firmware_version,
     });
 
-    this.temperature = this.toggle(S.TemperatureSensor, `${device.name} 温度`, !!events.te);
-    this.temperature?.getCharacteristic(C.CurrentTemperature)
-      .setProps({ minValue: -50, maxValue: 100 })
-      .onGet(() => this.device.newest_events?.te?.val ?? 0);
-
-    this.humidity = this.toggle(S.HumiditySensor, `${device.name} 湿度`, !!events.hu);
-    this.humidity?.getCharacteristic(C.CurrentRelativeHumidity)
-      .onGet(() => clamp(this.device.newest_events?.hu?.val ?? 0, 0, 100));
-
-    this.light = this.toggle(S.LightSensor, `${device.name} 照度`, !!events.il);
-    this.light?.getCharacteristic(C.CurrentAmbientLightLevel)
-      .onGet(() => illuminance(this.device.newest_events?.il?.val));
-
-    this.motion = this.toggle(S.MotionSensor, `${device.name} 人感`, !!events.mo);
-    this.motion?.getCharacteristic(C.MotionDetected)
-      .onGet(() => this.motionDetected());
-
+    this.syncServices(true);
     this.push();
   }
 
   update(device: Device): void {
     this.device = device;
+    this.syncServices(false);
     this.push();
   }
 
@@ -65,13 +48,49 @@ export class RemoSensorAccessory implements StateHandler<Device> {
     }
   }
 
-  private toggle(type: ServiceType, name: string, enabled: boolean): Service | undefined {
+  /**
+   * Add a service for every sensor present in newest_events. A sensor can show up after start-up (e.g. a newly
+   * set-up Remo, or the first motion event), so this also runs on every update. Services of missing sensors are
+   * only removed at start-up: removing on one odd response would drop the user's automations.
+   */
+  private syncServices(removeMissing: boolean): void {
+    const { Characteristic: C, Service: S } = this.platform;
+    const events = this.device.newest_events ?? {};
+    const name = this.device.name;
+
+    if (!this.temperature || removeMissing) {
+      this.temperature = this.toggle(S.TemperatureSensor, `${name} 温度`, !!events.te, removeMissing);
+      this.temperature?.getCharacteristic(C.CurrentTemperature)
+        .setProps({ minValue: -50, maxValue: 100 })
+        .onGet(() => this.device.newest_events?.te?.val ?? 0);
+    }
+    if (!this.humidity || removeMissing) {
+      this.humidity = this.toggle(S.HumiditySensor, `${name} 湿度`, !!events.hu, removeMissing);
+      this.humidity?.getCharacteristic(C.CurrentRelativeHumidity)
+        .onGet(() => clamp(this.device.newest_events?.hu?.val ?? 0, 0, 100));
+    }
+    if (!this.light || removeMissing) {
+      this.light = this.toggle(S.LightSensor, `${name} 照度`, !!events.il, removeMissing);
+      this.light?.getCharacteristic(C.CurrentAmbientLightLevel)
+        .onGet(() => illuminance(this.device.newest_events?.il?.val));
+    }
+    if (!this.motion || removeMissing) {
+      this.motion = this.toggle(S.MotionSensor, `${name} 人感`, !!events.mo, removeMissing);
+      this.motion?.getCharacteristic(C.MotionDetected)
+        .onGet(() => this.motionDetected());
+    }
+  }
+
+  private toggle(type: ServiceType, name: string, enabled: boolean, removeMissing: boolean): Service | undefined {
     const existing = findService(this.accessory, type);
     if (!enabled) {
-      if (existing) {
+      if (existing && removeMissing) {
         this.accessory.removeService(existing);
       }
       return undefined;
+    }
+    if (!existing && !removeMissing) {
+      this.platform.log.info(`[${this.device.name}] Adding ${name}.`);
     }
     const service = existing ?? this.accessory.addService(new type(name));
     service.setCharacteristic(this.platform.Characteristic.Name, name);

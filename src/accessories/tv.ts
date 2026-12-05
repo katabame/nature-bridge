@@ -35,6 +35,9 @@ const INPUT_LABELS: Record<string, string> = {
   'input-cs': 'CS',
 };
 
+const isInput = (b: Button) => b.name.startsWith('input');
+const inputKey = (buttons: Button[]) => buttons.filter(isInput).map((b) => b.name).join(',');
+
 /**
  * TV (type 'TV') as a Television with input sources and a speaker.
  * The Cloud API does not report TV power, so the last known state is remembered locally.
@@ -81,7 +84,11 @@ export class TvAccessory implements StateHandler<Appliance> {
         if (on === this.isActive()) {
           return;
         }
-        await this.press(on ? ['power-on', 'power'] : ['power-off', 'power']);
+        if (!await this.press(on ? ['power-on', 'power'] : ['power-off', 'power'], 'warn')) {
+          // Nothing was sent; keep showing the previous state.
+          setTimeout(() => this.tv.updateCharacteristic(C.Active, this.isActive() ? C.Active.ACTIVE : C.Active.INACTIVE), 300);
+          return;
+        }
         this.accessory.context.tvActive = on;
         // Homebridge only writes the accessory cache on a clean shutdown; persist now so the state survives a crash.
         this.platform.api.updatePlatformAccessories([this.accessory]);
@@ -103,8 +110,7 @@ export class TvAccessory implements StateHandler<Appliance> {
       .onGet(() => this.activeIdentifier())
       .onSet(async (v) => {
         const input = this.inputs[(v as number) - 1];
-        if (input) {
-          await this.press([input.name]);
+        if (input && await this.press([input.name])) {
           this.lastIdentifier = v as number;
         }
       });
@@ -130,6 +136,10 @@ export class TvAccessory implements StateHandler<Appliance> {
 
   update(appliance: Appliance): void {
     this.buttons = appliance.tv?.buttons ?? this.buttons;
+    // Input buttons can be added or removed in the Nature app.
+    if (inputKey(this.buttons) !== inputKey(this.inputs)) {
+      this.setupInputs();
+    }
     this.state = appliance.tv?.state ?? this.state;
     this.tv.updateCharacteristic(this.platform.Characteristic.ActiveIdentifier, this.activeIdentifier());
   }
@@ -140,7 +150,7 @@ export class TvAccessory implements StateHandler<Appliance> {
 
   private setupInputs(): void {
     const { Characteristic: C, Service: S } = this.platform;
-    this.inputs = this.buttons.filter((b) => b.name.startsWith('input'));
+    this.inputs = this.buttons.filter(isInput);
     const keep = new Set(this.inputs.map((b) => `input:${b.name}`));
     pruneServices(this.accessory, S.InputSource, keep);
 
@@ -169,12 +179,13 @@ export class TvAccessory implements StateHandler<Appliance> {
     return this.lastIdentifier;
   }
 
-  private async press(candidates: string[]): Promise<void> {
+  /** Send the first of `candidates` this remote has. Returns false when it has none of them. */
+  private async press(candidates: string[], level: 'debug' | 'warn' = 'debug'): Promise<boolean> {
     const names = new Set(this.buttons.map((b) => b.name));
     const button = candidates.find((c) => names.has(c));
     if (!button) {
-      this.platform.log.debug(`[${this.accessory.displayName}] None of the buttons [${candidates.join(', ')}] exist on this remote.`);
-      return;
+      this.platform.log[level](`[${this.accessory.displayName}] None of the buttons [${candidates.join(', ')}] exist on this remote.`);
+      return false;
     }
     try {
       const id = this.applianceId;
@@ -182,5 +193,6 @@ export class TvAccessory implements StateHandler<Appliance> {
     } catch (e) {
       throw this.platform.communicationError(e, `[${this.accessory.displayName}] Sending TV button "${button}"`);
     }
+    return true;
   }
 }

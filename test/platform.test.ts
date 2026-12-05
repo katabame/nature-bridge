@@ -74,6 +74,8 @@ class FakeNature {
   headers: Record<string, string> = {};
   /** Resolve to release a held GET /1/appliances response. */
   holdAppliances?: Promise<void>;
+  /** Resolve to release held POST responses (applied to the state once released). */
+  holdPosts?: Promise<void>;
 
   fetch = async (url: string, init?: RequestInit): Promise<Response> => {
     const path = new URL(url).pathname;
@@ -95,6 +97,7 @@ class FakeNature {
       await this.holdAppliances;
       return json(snapshot);
     }
+    await this.holdPosts;
     const params = new URLSearchParams(body);
     const appliance = this.appliances.find((a) => path.includes(`/${a.id}/`));
     if (path.endsWith('/aircon_settings') && appliance?.settings) {
@@ -275,6 +278,21 @@ describe('resilience', () => {
     expect(logs.some(([l, m]) => l === 'error' && m.includes('壊れたエアコン'))).toBe(true);
   });
 
+  it('reads hand-written options with the wrong type as intended', async () => {
+    nature.appliances.push({ ...makeLight(), id: 'l2', nickname: '照' }); // a substring of "照明"
+    await launch({ exclude: '照明', exposeSensors: 'false' } as unknown as Partial<NatureBridgeConfig>);
+    expect(registered.map((a) => a.displayName).sort()).toEqual(['エアコン', '扇風機-ir1', '照'].sort());
+  });
+
+  it('makes cached accessories answer "No Response" when no access token is set', async () => {
+    await launch();
+    const cached = [...registered];
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    await launch({ accessToken: '' }, cached);
+    await expect(set(lb, api.hap.Characteristic.On, true)).rejects.toBe(api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    expect(logs.some(([l, m]) => l === 'error' && m.includes('accessToken is not configured'))).toBe(true);
+  });
+
   it('warns when refreshInterval is below the minimum', async () => {
     await launch({ refreshInterval: 10 });
     expect(logs.some(([l, m]) => l === 'warn' && m.includes('using 30s'))).toBe(true);
@@ -293,6 +311,28 @@ describe('air conditioner', () => {
     ]);
     expect(nature.posts()).toEqual(['/1/appliances/ac1/aircon_settings operation_mode=warm&temperature=22&button=']);
     expect(await get(hc, C.CurrentHeaterCoolerState)).toBe(C.CurrentHeaterCoolerState.HEATING);
+  });
+
+  it('does not drop a change made while the previous request is still in flight', async () => {
+    await launch();
+    const hc = accessory('エアコン').getService(api.hap.Service.HeaterCooler)!;
+    const C = api.hap.Characteristic;
+
+    let release!: () => void;
+    nature.holdPosts = new Promise((r) => (release = r));
+    const powerOn = set(hc, C.Active, 1);
+    await new Promise((r) => setTimeout(r, 600)); // the power-on request is now in flight
+    const temperature = set(hc, C.CoolingThresholdTemperature, 22);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(nature.posts()).toEqual(['/1/appliances/ac1/aircon_settings button=']);
+
+    release();
+    await Promise.all([powerOn, temperature]);
+    expect(nature.posts()).toEqual([
+      '/1/appliances/ac1/aircon_settings button=',
+      '/1/appliances/ac1/aircon_settings temperature=22',
+    ]);
+    expect(await get(hc, C.CoolingThresholdTemperature)).toBe(22);
   });
 
   it('toggles swing', async () => {
@@ -362,6 +402,28 @@ describe('Toshiba air conditioner (real data)', () => {
   });
 });
 
+describe('light', () => {
+  it('re-sends an explicit on button even when Nature already reports on', async () => {
+    nature.appliances = [makeLight('on')];
+    await launch();
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    await set(lb, api.hap.Characteristic.On, true);
+    expect(nature.posts()).toEqual(['/1/appliances/l1/light button=on']);
+  });
+
+  it('does not press a toggle button when the state already matches', async () => {
+    const light = makeLight('on');
+    light.light!.buttons = [{ name: 'onoff', image: '', label: 'onoff' }];
+    nature.appliances = [light];
+    await launch();
+    const lb = accessory('照明').getService(api.hap.Service.Lightbulb)!;
+    await set(lb, api.hap.Characteristic.On, true);
+    expect(nature.posts()).toEqual([]);
+    await set(lb, api.hap.Characteristic.On, false);
+    expect(nature.posts()).toEqual(['/1/appliances/l1/light button=onoff']);
+  });
+});
+
 describe('Toshiba TV (real data)', () => {
   it('maps the "t" input state to the terrestrial input, regardless of button order', async () => {
     const tv = toshibaTv();
@@ -401,6 +463,43 @@ describe('TV', () => {
     expect(nature.posts()).toEqual(['/1/appliances/tv1/tv button=power']);
     expect(tv.context.tvActive).toBe(true);
     expect(updated).toContain(tv);
+  });
+
+  it('keeps the power state and warns when the remote has no power button', async () => {
+    nature.appliances = [{
+      id: 'tv1', type: 'TV', nickname: 'テレビ', image: '', signals: [],
+      tv: { buttons: [{ name: 'vol-up', image: '', label: 'vol-up' }], state: { input: 't' } },
+    }];
+    await launch();
+    const tv = accessory('テレビ');
+    const C = api.hap.Characteristic;
+    await set(tv.getService(api.hap.Service.Television)!, C.Active, 1);
+    expect(nature.posts()).toEqual([]);
+    expect(tv.context.tvActive).not.toBe(true);
+    expect(logs.some(([l, m]) => l === 'warn' && m.includes('power'))).toBe(true);
+  });
+
+  it('follows input buttons added or removed in the Nature app', async () => {
+    const buttons = (...names: string[]) => names.map((name) => ({ name, image: '', label: name }));
+    const tvAppliance: Appliance = {
+      id: 'tv1', type: 'TV', nickname: 'テレビ', image: '', signals: [],
+      tv: { buttons: buttons('power', 'input-terrestrial', 'input-bs'), state: { input: 't' } },
+    };
+    nature.appliances = [tvAppliance];
+    await launch();
+    const acc = accessory('テレビ');
+    const inputs = () => acc.services.filter((s) => s.UUID === api.hap.Service.InputSource.UUID).map((s) => s.subtype);
+    expect(inputs()).toEqual(['input:input-terrestrial', 'input:input-bs']);
+
+    tvAppliance.tv!.buttons = buttons('power', 'input-terrestrial', 'input-hdmi1');
+    await platform.poll();
+    expect(inputs()).toEqual(['input:input-terrestrial', 'input:input-hdmi1']);
+    const television = acc.getService(api.hap.Service.Television)!;
+    expect(television.linkedServices.filter((s) => s.UUID === api.hap.Service.InputSource.UUID).map((s) => s.subtype))
+      .toEqual(['input:input-terrestrial', 'input:input-hdmi1']);
+
+    await set(television, api.hap.Characteristic.ActiveIdentifier, 2);
+    expect(nature.posts()).toEqual(['/1/appliances/tv1/tv button=input-hdmi1']);
   });
 });
 
@@ -468,5 +567,32 @@ describe('Remo sensors', () => {
     nature.devices = [makeDevice({ online: true })];
     await platform.poll();
     expect(temp.getCharacteristic(C.StatusFault).value).toBe(C.StatusFault.NO_FAULT);
+  });
+
+  it('adds sensors that start reporting after start-up', async () => {
+    nature.devices = [makeDevice({ newest_events: { te: { val: 20, created_at: iso() } } })];
+    await launch();
+    const remo = accessory('Remo');
+    expect(remo.getService(api.hap.Service.MotionSensor)).toBeUndefined();
+
+    nature.devices = [makeDevice({ newest_events: { te: { val: 20, created_at: iso() }, mo: { val: 1, created_at: iso() } } })];
+    await platform.poll();
+    const motion = remo.getService(api.hap.Service.MotionSensor)!;
+    expect(await get(motion, api.hap.Characteristic.MotionDetected)).toBe(true);
+
+    // A sensor missing from one response is kept.
+    nature.devices = [makeDevice({ newest_events: { te: { val: 20, created_at: iso() } } })];
+    await platform.poll();
+    expect(remo.getService(api.hap.Service.MotionSensor)).toBe(motion);
+  });
+
+  it('adds a Remo whose sensors start reporting after start-up', async () => {
+    nature.devices = [makeDevice({ newest_events: {} })];
+    await launch();
+    expect(registered.map((a) => a.displayName)).not.toContain('Remo');
+
+    nature.devices = [makeDevice()];
+    await platform.poll();
+    expect(accessory('Remo').getService(api.hap.Service.TemperatureSensor)).toBeDefined();
   });
 });

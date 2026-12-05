@@ -42,6 +42,9 @@ export class AirconAccessory implements StateHandler<Appliance> {
   private pending: PendingChange = {};
   private pendingWaiters: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
   private timer?: NodeJS.Timeout;
+  /** The request being sent, if any. The next one waits for it, so it is built from the settings it returns. */
+  private inflight?: Promise<void>;
+  private sending?: PendingChange;
   /** Last HeaterCooler target, kept while the unit runs in a mode HeaterCooler cannot express. */
   private lastTarget: number;
 
@@ -98,7 +101,7 @@ export class AirconAccessory implements StateHandler<Appliance> {
     if (appliance.aircon) {
       this.aircon = appliance.aircon;
     }
-    if (appliance.settings && !this.timer) {
+    if (appliance.settings && !this.timer && !this.inflight) {
       this.settings = appliance.settings;
     }
     this.deviceId = appliance.device?.id ?? this.deviceId;
@@ -132,7 +135,7 @@ export class AirconAccessory implements StateHandler<Appliance> {
       .onSet((v) => {
         // Apply only when the unit is (about to be) in this threshold's mode, or in an 'auto' mode that
         // accepts absolute temperatures. Other cases (e.g. heating threshold while cooling) are ignored.
-        const targetMode = this.pending.mode ?? this.settings.mode;
+        const targetMode = this.pending.mode ?? this.sending?.mode ?? this.settings.mode;
         if (targetMode === mode || (targetMode === 'auto' && temperatureProps(this.aircon, 'auto'))) {
           return this.enqueue({ temperature: v as number });
         }
@@ -234,27 +237,49 @@ export class AirconAccessory implements StateHandler<Appliance> {
   }
 
   private async flush(): Promise<void> {
+    this.timer = undefined;
+    const previous = this.inflight;
+    const run = (async () => {
+      // Without waiting, a change made while e.g. a power-on request is in flight would be compared with the
+      // old "off" settings and dropped.
+      await previous;
+      await this.send(); // never rejects: errors are passed to the waiters
+    })();
+    this.inflight = run;
+    try {
+      await run;
+    } finally {
+      if (this.inflight === run) {
+        this.inflight = undefined;
+      }
+    }
+  }
+
+  private async send(): Promise<void> {
     const change = this.pending;
     const waiters = this.pendingWaiters;
     this.pending = {};
     this.pendingWaiters = [];
-    this.timer = undefined;
-
-    const req = buildRequest(this.aircon, this.settings, change);
-    if (!req) {
-      waiters.forEach((w) => w.resolve());
-      this.pushState();
-      return;
+    if (waiters.length === 0) {
+      return; // already sent together with an earlier request
     }
+
     const name = this.accessory.displayName;
-    this.platform.log.info(`[${name}] aircon_settings`, JSON.stringify(req));
     try {
-      const id = this.applianceId;
-      this.settings = await this.platform.command(id, () => this.platform.client!.updateAirconSettings(id, req));
+      const req = buildRequest(this.aircon, this.settings, change);
+      if (req) {
+        this.platform.log.info(`[${name}] aircon_settings`, JSON.stringify(req));
+        this.sending = change;
+        const id = this.applianceId;
+        this.settings = await this.platform.command(id, () => this.platform.client!.updateAirconSettings(id, req));
+      }
       waiters.forEach((w) => w.resolve());
     } catch (e) {
+      // Also covers unexpected errors in buildRequest: every waiter must settle, or HomeKit waits until it times out.
       const err = this.platform.communicationError(e, `[${name}] Updating air conditioner`);
       waiters.forEach((w) => w.reject(err));
+    } finally {
+      this.sending = undefined;
     }
     this.pushState();
   }
