@@ -13,6 +13,14 @@
 | 自分で登録した赤外線家電（`IR`） | 電球＋シグナルごとのスイッチ | `on` と `off`（「オン」「オフ」「点灯」「消灯」も可）の信号がそろっていれば、状態付きの電球 1 つにまとめます。それ以外の信号は、オンにすると信号を送り 1 秒後に自動でオフに戻るスイッチになります |
 | スマートメーター（`EL_SMART_METER`、Remo E / E lite） | コンセント＋Eve の電力値 | 瞬時電力 (W) と積算電力量 (kWh)。オプションで照度センサーも追加できます（lux = W） |
 
+## インストール
+
+Homebridge UI の「プラグイン」画面で `homebridge-nature-bridge` を検索してインストールしてください。コマンドで入れる場合は、Homebridge のフォルダー（通常は `/var/lib/homebridge`）で次を実行します。
+
+```sh
+npm install homebridge-nature-bridge
+```
+
 ## 設定
 
 アクセストークンは [home.nature.global](https://home.nature.global) で発行してください。
@@ -59,3 +67,7 @@ npm run lint      # ESLint
 npm test          # ユニットテストと Homebridge 込みの結合テスト（vitest）
 npm run build     # dist/ に出力
 ```
+
+## ライセンス
+
+[MIT](LICENSE)

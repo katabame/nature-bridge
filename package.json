@@ -4,7 +4,7 @@
   "type": "module",
   "version": "0.3.2",
   "description": "Homebridge plugin for Nature Remo (Cloud API): air conditioners, lights, TVs, IR signals, sensors and smart meters.",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "keywords": [
     "homebridge-plugin",
     "supports-hap",
